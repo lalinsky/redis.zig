@@ -32,7 +32,7 @@ pub const Options = struct {
 pub const SetOpts = Connection.SetOpts;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
-pub const Result = Connection.Result;
+pub const Value = Connection.Value;
 
 pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !Client {
     const host, const port = parseServer(server) orelse return error.InvalidServer;
@@ -126,8 +126,12 @@ fn parseServer(server: []const u8) ?struct { []const u8, u16 } {
 
 // --- String commands ---
 
-pub fn get(self: *Client, key: []const u8, buf: []u8) !?[]u8 {
-    return self.withConnection(Connection.get, .{ key, buf });
+pub fn get(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.get, .{ allocator, key });
+}
+
+pub fn mget(self: *Client, allocator: Allocator, keys: []const []const u8) ![]?[]u8 {
+    return self.withConnection(Connection.mget, .{ allocator, keys });
 }
 
 pub fn set(self: *Client, key: []const u8, value: []const u8, opts: SetOpts) !void {
@@ -168,8 +172,8 @@ pub fn exists(self: *Client, keys: []const []const u8) !i64 {
 
 // --- Hash commands ---
 
-pub fn hget(self: *Client, key: []const u8, field: []const u8, buf: []u8) !?[]u8 {
-    return self.withConnection(Connection.hget, .{ key, field, buf });
+pub fn hget(self: *Client, allocator: Allocator, key: []const u8, field: []const u8) !?[]u8 {
+    return self.withConnection(Connection.hget, .{ allocator, key, field });
 }
 
 pub fn hset(self: *Client, key: []const u8, field: []const u8, value: []const u8) !i64 {
@@ -196,19 +200,19 @@ pub fn hincrby(self: *Client, key: []const u8, field: []const u8, delta: i64) !i
     return self.withConnection(Connection.hincrby, .{ key, field, delta });
 }
 
-pub fn hgetall(self: *Client, allocator: Allocator, key: []const u8) !Result([]FieldValue) {
+pub fn hgetall(self: *Client, allocator: Allocator, key: []const u8) ![]FieldValue {
     return self.withConnection(Connection.hgetall, .{ allocator, key });
 }
 
-pub fn hkeys(self: *Client, allocator: Allocator, key: []const u8) !Result([][]u8) {
+pub fn hkeys(self: *Client, allocator: Allocator, key: []const u8) ![][]u8 {
     return self.withConnection(Connection.hkeys, .{ allocator, key });
 }
 
-pub fn hvals(self: *Client, allocator: Allocator, key: []const u8) !Result([][]u8) {
+pub fn hvals(self: *Client, allocator: Allocator, key: []const u8) ![][]u8 {
     return self.withConnection(Connection.hvals, .{ allocator, key });
 }
 
-pub fn hmget(self: *Client, allocator: Allocator, key: []const u8, fields: []const []const u8) !Result([]?[]u8) {
+pub fn hmget(self: *Client, allocator: Allocator, key: []const u8, fields: []const []const u8) ![]?[]u8 {
     return self.withConnection(Connection.hmget, .{ allocator, key, fields });
 }
 
@@ -224,6 +228,14 @@ pub fn flushDB(self: *Client) !void {
 
 pub fn dbSize(self: *Client) !i64 {
     return self.withConnection(Connection.dbSize, .{});
+}
+
+// --- Generic commands ---
+
+/// Send any command and read its reply as a generic value.
+/// A Redis error reply is returned as `.err`, not as `error.RedisError`.
+pub fn command(self: *Client, allocator: Allocator, args: []const []const u8) !Value {
+    return self.withConnection(Connection.command, .{ allocator, args });
 }
 
 // --- Tests ---
@@ -256,8 +268,9 @@ test "Client get/set" {
 
     try client.set("client_test_key", "client_test_value", .{});
 
-    var buf: [1024]u8 = undefined;
-    const value = try client.get("client_test_key", &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try client.get(arena.allocator(), "client_test_key");
 
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("client_test_value", value.?);
@@ -267,8 +280,9 @@ test "Client get non-existent returns null" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
     defer client.deinit();
 
-    var buf: [1024]u8 = undefined;
-    const value = try client.get("non_existent_client_key", &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try client.get(arena.allocator(), "non_existent_client_key");
 
     try std.testing.expect(value == null);
 }
@@ -294,8 +308,9 @@ test "Client del" {
     const deleted = try client.del(&.{"client_delete_key"});
     try std.testing.expectEqual(1, deleted);
 
-    var buf: [1024]u8 = undefined;
-    const value = try client.get("client_delete_key", &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try client.get(arena.allocator(), "client_delete_key");
     try std.testing.expect(value == null);
 }
 
@@ -328,12 +343,31 @@ test "Client connection reused after RedisError" {
     _ = client.incr("error_test_key") catch {};
 
     // Connection should still work
-    var buf: [1024]u8 = undefined;
-    const value = try client.get("error_test_key", &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try client.get(arena.allocator(), "error_test_key");
     try std.testing.expectEqualStrings("not_a_number", value.?);
 
     // Verify connection was reused
     try std.testing.expect(!client.pool.isEmpty());
+}
+
+test "Client connection reused after OutOfMemory" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
+    defer client.deinit();
+
+    try client.set("oom_test_key", "a value that does not fit", .{});
+
+    var buf: [4]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    try std.testing.expectError(error.OutOfMemory, client.get(fba.allocator(), "oom_test_key"));
+
+    // The reply was skipped, so the connection went back to the pool.
+    try std.testing.expect(!client.pool.isEmpty());
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("a value that does not fit", (try client.get(arena.allocator(), "oom_test_key")).?);
 }
 
 test "retry after server restart" {
@@ -348,8 +382,9 @@ test "retry after server restart" {
     try client.set("retry_test_key", "before_restart", .{});
 
     // Verify it's there
-    var buf: [1024]u8 = undefined;
-    const value1 = try client.get("retry_test_key", &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const value1 = try client.get(arena.allocator(), "retry_test_key");
     try std.testing.expectEqualStrings("before_restart", value1.?);
 
     // Stop immediately (no grace period)
@@ -367,6 +402,6 @@ test "retry after server restart" {
 
     start_thread.join();
 
-    const value2 = try client.get("retry_test_key", &buf);
+    const value2 = try client.get(arena.allocator(), "retry_test_key");
     try std.testing.expectEqualStrings("after_restart", value2.?);
 }

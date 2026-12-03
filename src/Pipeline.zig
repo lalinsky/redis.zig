@@ -14,12 +14,23 @@ pending_buf: [max_commands]ResponseType = undefined,
 pending_len: usize = 0,
 healthy: bool = true,
 
-pub const ResponseType = enum { simple_string, integer, bulk_string, ok_or_nil };
+pub const ResponseType = enum {
+    simple_string,
+    integer,
+    bulk_string,
+    ok_or_nil,
+    bulk_string_array,
+    opt_bulk_string_array,
+    field_pairs,
+};
 
 pub const Result = union(enum) {
     ok: void,
     integer: i64,
     bulk_string: ?[]u8,
+    bulk_string_array: [][]u8,
+    opt_bulk_string_array: []?[]u8,
+    field_pairs: []Connection.FieldValue,
     redis_error: void,
 };
 
@@ -53,36 +64,19 @@ fn writeCommand(self: *Pipeline, args: []const []const u8) !void {
 
 fn readResponse(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) !Result {
     const p = self.protocol();
-    switch (resp_type) {
-        .simple_string => {
-            p.readSimpleStringResponse() catch |err| {
-                if (err == error.RedisError) return .{ .redis_error = {} };
-                return mapReadError(self, err);
-            };
-            return .{ .ok = {} };
-        },
-        .integer => {
-            const val = p.readIntegerResponse() catch |err| {
-                if (err == error.RedisError) return .{ .redis_error = {} };
-                return mapReadError(self, err);
-            };
-            return .{ .integer = val };
-        },
-        .bulk_string => {
-            const val = p.readBulkStringResponseAlloc(allocator) catch |err| {
-                if (err == error.RedisError) return .{ .redis_error = {} };
-                return mapReadError(self, err);
-            };
-            return .{ .bulk_string = val };
-        },
-        .ok_or_nil => {
-            p.readOkOrNilResponse() catch |err| {
-                if (err == error.RedisError) return .{ .redis_error = {} };
-                return mapReadError(self, err);
-            };
-            return .{ .ok = {} };
-        },
-    }
+    const result: Protocol.AllocError!Result = switch (resp_type) {
+        .simple_string => if (p.readSimpleStringResponse()) .ok else |err| err,
+        .ok_or_nil => if (p.readOkOrNilResponse()) .ok else |err| err,
+        .integer => if (p.readIntegerResponse()) |v| .{ .integer = v } else |err| err,
+        .bulk_string => if (p.readBulkStringResponse(allocator)) |v| .{ .bulk_string = v } else |err| err,
+        .bulk_string_array => if (p.readBulkStringArrayResponse(allocator)) |v| .{ .bulk_string_array = v } else |err| err,
+        .opt_bulk_string_array => if (p.readOptBulkStringArrayResponse(allocator)) |v| .{ .opt_bulk_string_array = v } else |err| err,
+        .field_pairs => if (p.readFieldPairsResponse(allocator)) |v| .{ .field_pairs = v } else |err| err,
+    };
+    return result catch |err| {
+        if (err == error.RedisError) return .{ .redis_error = {} };
+        return self.mapReadError(err);
+    };
 }
 
 fn mapReadError(self: *Pipeline, err: anyerror) anyerror {
@@ -114,6 +108,15 @@ pub fn del(self: *Pipeline, keys: []const []const u8) !void {
     @memcpy(args_buf[1 .. 1 + keys.len], keys);
     try self.writeCommand(args_buf[0 .. 1 + keys.len]);
     try self.appendPending(.integer);
+}
+
+pub fn mget(self: *Pipeline, keys: []const []const u8) !void {
+    if (keys.len > Connection.max_keys) return error.TooManyKeys;
+    var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
+    args_buf[0] = "MGET";
+    @memcpy(args_buf[1 .. 1 + keys.len], keys);
+    try self.writeCommand(args_buf[0 .. 1 + keys.len]);
+    try self.appendPending(.opt_bulk_string_array);
 }
 
 pub fn incr(self: *Pipeline, key: []const u8) !void {
@@ -213,6 +216,31 @@ pub fn hincrby(self: *Pipeline, key: []const u8, field: []const u8, delta: i64) 
     try self.writeCommand(&.{ "HINCRBY", key, field, delta_str });
 }
 
+pub fn hgetall(self: *Pipeline, key: []const u8) !void {
+    try self.appendPending(.field_pairs);
+    try self.writeCommand(&.{ "HGETALL", key });
+}
+
+pub fn hkeys(self: *Pipeline, key: []const u8) !void {
+    try self.appendPending(.bulk_string_array);
+    try self.writeCommand(&.{ "HKEYS", key });
+}
+
+pub fn hvals(self: *Pipeline, key: []const u8) !void {
+    try self.appendPending(.bulk_string_array);
+    try self.writeCommand(&.{ "HVALS", key });
+}
+
+pub fn hmget(self: *Pipeline, key: []const u8, fields: []const []const u8) !void {
+    if (fields.len > Connection.max_keys) return error.TooManyKeys;
+    try self.appendPending(.opt_bulk_string_array);
+    var args_buf: [Connection.max_keys + 2][]const u8 = undefined;
+    args_buf[0] = "HMGET";
+    args_buf[1] = key;
+    @memcpy(args_buf[2 .. 2 + fields.len], fields);
+    try self.writeCommand(args_buf[0 .. 2 + fields.len]);
+}
+
 // --- Server commands ---
 
 pub fn ping(self: *Pipeline) !void {
@@ -232,11 +260,13 @@ pub fn dbSize(self: *Pipeline) !void {
 
 // --- Execution ---
 
-pub fn exec(self: *Pipeline, arena: *std.heap.ArenaAllocator) ![]Result {
-    const alloc = arena.allocator();
+/// Send all queued commands and read their replies.
+/// Replies are allocated from `allocator` and owned by the caller;
+/// an arena is the easiest way to free them.
+pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
     const count = self.pending_len;
 
-    const results = try alloc.alloc(Result, count);
+    const results = try allocator.alloc(Result, count);
 
     // Flush all buffered commands
     self.protocol().writer.flush() catch |err| switch (err) {
@@ -248,7 +278,7 @@ pub fn exec(self: *Pipeline, arena: *std.heap.ArenaAllocator) ![]Result {
 
     // Read all responses
     for (self.pending_buf[0..count], results) |resp_type, *result| {
-        result.* = try self.readResponse(resp_type, alloc);
+        result.* = try self.readResponse(resp_type, allocator);
     }
 
     self.pending_len = 0;
@@ -274,7 +304,7 @@ test "pipeline set + get" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(4, results.len);
 
     // SET results
@@ -303,7 +333,7 @@ test "pipeline multiple incr" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(3, results.len);
 
     try std.testing.expectEqual(1, results[0].integer);
@@ -327,7 +357,7 @@ test "pipeline mixed commands" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(5, results.len);
 
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
@@ -352,10 +382,49 @@ test "pipeline error handling" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(3, results.len);
 
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
     try std.testing.expectEqual(.redis_error, std.meta.activeTag(results[1]));
     try std.testing.expectEqualStrings("not_a_number", results[2].bulk_string.?);
+}
+
+test "pipeline mget and hash arrays" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    _ = try conn.del(&.{ "pipe_mget1", "pipe_mget_missing", "pipe_hash" });
+
+    var pipe = Pipeline.init(&conn, null);
+
+    try pipe.set("pipe_mget1", "v1", .{});
+    try pipe.mget(&.{ "pipe_mget1", "pipe_mget_missing" });
+    try pipe.hset("pipe_hash", "f1", "v1");
+    try pipe.hgetall("pipe_hash");
+    try pipe.hkeys("pipe_hash");
+    try pipe.hmget("pipe_hash", &.{ "f1", "missing" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const results = try pipe.exec(arena.allocator());
+    try std.testing.expectEqual(6, results.len);
+
+    const values = results[1].opt_bulk_string_array;
+    try std.testing.expectEqual(2, values.len);
+    try std.testing.expectEqualStrings("v1", values[0].?);
+    try std.testing.expect(values[1] == null);
+
+    const pairs = results[3].field_pairs;
+    try std.testing.expectEqual(1, pairs.len);
+    try std.testing.expectEqualStrings("f1", pairs[0].field);
+    try std.testing.expectEqualStrings("v1", pairs[0].value);
+
+    try std.testing.expectEqual(1, results[4].bulk_string_array.len);
+    try std.testing.expectEqualStrings("f1", results[4].bulk_string_array[0]);
+
+    try std.testing.expectEqualStrings("v1", results[5].opt_bulk_string_array[0].?);
+    try std.testing.expect(results[5].opt_bulk_string_array[1] == null);
 }

@@ -11,7 +11,7 @@ pub const Protocol = @import("Protocol.zig");
 pub const SetOpts = Connection.SetOpts;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
-pub const Result = Connection.Result;
+pub const Value = Connection.Value;
 
 /// Connect to a single Redis server with default options.
 pub fn connect(gpa: Allocator, io: std.Io, server: []const u8) !Client {
