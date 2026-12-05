@@ -29,12 +29,17 @@ pub fn main(init: std.process.Init) !void {
     // Set a value
     try client.set("hello", "world", .{});
 
-    // Results are allocated from the allocator you pass in
+    // Get a value, borrowed from the connection until deinit
+    {
+        var hello = try client.get("hello");
+        defer hello.deinit();
+        if (hello.value) |v| std.debug.print("Value: {s}\n", .{v});
+    }
+
+    // Or copy it into memory from an allocator
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-
-    // Get a value
-    if (try client.get(arena.allocator(), "hello")) |value| {
+    if (try client.getAlloc(arena.allocator(), "hello")) |value| {
         std.debug.print("Value: {s}\n", .{value});
     }
 
@@ -52,11 +57,18 @@ pub fn main(init: std.process.Init) !void {
 
 ### Memory
 
-Commands that return a single string take an `Allocator` as their first
-argument. The string is allocated from it and owned by the caller. If the
-allocator runs out of memory, the command returns `error.OutOfMemory` and
-the connection stays usable. `getBuf(buf, key)` reads a value into a buffer
-you provide instead, and returns `error.ValueTooLarge` if it doesn't fit.
+Commands that return a single string, `get` and `hget`, come in three
+forms:
+
+- `get(key)` returns a `redis.BorrowedString`. Its `value` is borrowed from
+  the connection's read buffer, and it holds the connection until `deinit`.
+  A value that doesn't fit in the read buffer returns
+  `error.ValueTooLarge`; it is skipped, so read it with `getAlloc`.
+- `getAlloc(allocator, key)` copies the value into memory from `allocator`,
+  owned by the caller, without a length limit. If the allocator runs out of
+  memory, it returns `error.OutOfMemory` and the connection stays usable.
+- `getBuf(buf, key)` copies the value into a buffer you provide, and
+  returns `error.ValueTooLarge` if it doesn't fit.
 
 Commands that return many values, such as `mget` or `hgetall`, return an
 iterator that reads them straight from the connection:
@@ -82,10 +94,17 @@ while (try it.next()) |pair| {
   that weren't read, so you can stop at any point. On `Client`, other
   commands meanwhile use other connections from the pool.
 
+### Read Buffer Size
+
+Borrowed values (`get`, `hget`, iterator `next()`, `Reply.readString`) are
+slices of the connection's read buffer, so they can be at most
+`read_buffer_size` bytes (4096 by default), including protocol overhead.
+Size it for the largest value you want to borrow, and use the `Alloc` or
+`Buf` variants for anything larger. Each connection has its own buffer.
+
 ### String Commands
 
-- `get(allocator, key)` - Get the value of a key
-- `getBuf(buf, key)` - Get the value of a key into a buffer
+- `get(key)`, `getAlloc(allocator, key)`, `getBuf(buf, key)` - Get the value of a key
 - `mget(keys)` - Iterate over the values of keys, null for a missing key
 - `set(key, value, opts)` - Set the string value of a key
   - Options: `ex` (expire seconds), `nx` (only if not exists), `xx` (only if exists), `get` (return old value)
@@ -100,7 +119,7 @@ while (try it.next()) |pair| {
 
 ### Hash Commands
 
-- `hget(allocator, key, field)` - Get the value of a hash field
+- `hget(key, field)`, `hgetAlloc(allocator, key, field)`, `hgetBuf(buf, key, field)` - Get the value of a hash field
 - `hset(key, field, value)` - Set the value of a hash field
 - `hmset(key, fields)` - Set multiple hash fields
 - `hdel(key, fields)` - Delete one or more hash fields
@@ -180,8 +199,8 @@ and the connection stays usable. An error while reading or writing, after
 which the rest of a reply is unknown, breaks the connection. On `Client`, a
 broken connection is closed and the command is retried on a new one
 (`retry_attempts`, 2 by default), unless the task was canceled. Pipelines
-aren't retried. `query` and the commands that return iterators are retried
-only until their reply starts to arrive. The command may already have run, so a retry can apply it twice.
+aren't retried. `query` and the commands that return borrowed values or
+iterators are retried only until their reply starts to arrive. The command may already have run, so a retry can apply it twice.
 Set `retry_attempts = 0` where that matters. On a dedicated `Connection`,
 commands then return `error.ConnectionBroken`; close it and connect again.
 

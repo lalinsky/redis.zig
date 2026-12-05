@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     defer arena.deinit();
 
     // Get
-    if (try client.get(arena.allocator(), "hello")) |value| {
+    if (try client.getAlloc(arena.allocator(), "hello")) |value| {
         std.debug.print("GET hello = {s}\n", .{value});
     } else {
         std.debug.print("GET hello = (not found)\n", .{});
@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     try client.set("test", "value123", .{ .ex = 60 });
     std.debug.print("SET test = value123 (ex=60)\n", .{});
 
-    if (try client.get(arena.allocator(), "test")) |value| {
+    if (try client.getAlloc(arena.allocator(), "test")) |value| {
         const ttl = try client.ttl("test");
         std.debug.print("GET test = {s} (ttl={d}s)\n", .{ value, ttl });
     }
@@ -41,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
     const deleted = try client.del(&.{"hello"});
     std.debug.print("DEL hello (deleted={d})\n", .{deleted});
 
-    if (try client.get(arena.allocator(), "hello")) |value| {
+    if (try client.getAlloc(arena.allocator(), "hello")) |value| {
         std.debug.print("GET hello = {s}\n", .{value});
     } else {
         std.debug.print("GET hello = (not found)\n", .{});

@@ -4,6 +4,7 @@ const protocol = @import("protocol.zig");
 const Pipeline = @import("Pipeline.zig");
 const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
+const BorrowedString = @import("BorrowedString.zig");
 
 const Connection = @This();
 
@@ -171,9 +172,17 @@ fn Payload(comptime F: type) type {
 
 // --- String commands ---
 
-/// GET key - Get the value of a key
-pub fn get(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.command(&.{ "GET", key }, protocol.readBulk, .{allocator});
+/// GET key - Get the value of a key, borrowed from the read buffer
+///
+/// The result holds the connection until `deinit`. A value that doesn't fit
+/// in the read buffer returns `error.ValueTooLarge`; use `getAlloc` for it.
+pub fn get(self: *Connection, key: []const u8) !BorrowedString {
+    return .init(try self.query("GET", &.{key}));
+}
+
+/// GET key - Get the value of a key, copied into memory from `allocator`
+pub fn getAlloc(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.command(&.{ "GET", key }, protocol.readBulkAlloc, .{allocator});
 }
 
 /// GET key - Get the value of a key into `buf`
@@ -298,9 +307,27 @@ pub fn exists(self: *Connection, keys: []const []const u8) !i64 {
 
 // --- Hash commands ---
 
-/// HGET key field - Get the value of a hash field
-pub fn hget(self: *Connection, allocator: Allocator, key: []const u8, field: []const u8) !?[]u8 {
-    return self.command(&.{ "HGET", key, field }, protocol.readBulk, .{allocator});
+/// HGET key field - Get the value of a hash field, borrowed from the read
+/// buffer
+///
+/// The result holds the connection until `deinit`. A value that doesn't fit
+/// in the read buffer returns `error.ValueTooLarge`; use `hgetAlloc` for it.
+pub fn hget(self: *Connection, key: []const u8, field: []const u8) !BorrowedString {
+    return .init(try self.query("HGET", &.{ key, field }));
+}
+
+/// HGET key field - Get the value of a hash field, copied into memory from
+/// `allocator`
+pub fn hgetAlloc(self: *Connection, allocator: Allocator, key: []const u8, field: []const u8) !?[]u8 {
+    return self.command(&.{ "HGET", key, field }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// HGET key field - Get the value of a hash field into `buf`
+///
+/// Returns `error.ValueTooLarge` if the value doesn't fit. The value is
+/// skipped, so the connection stays usable.
+pub fn hgetBuf(self: *Connection, buf: []u8, key: []const u8, field: []const u8) !?[]u8 {
+    return self.command(&.{ "HGET", key, field }, protocol.readBulkBuf, .{buf});
 }
 
 /// HSET key field value - Set a hash field, returns number of new fields added
@@ -410,11 +437,49 @@ test "simple get/set" {
 
     try conn.set("test_key", "test_value", .{});
 
-    const value = try conn.get(std.testing.allocator, "test_key");
+    const value = try conn.getAlloc(std.testing.allocator, "test_key");
     defer if (value) |v| std.testing.allocator.free(v);
 
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("test_value", value.?);
+}
+
+test "get borrows the value" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{ .read_buffer_size = 64 });
+    defer conn.close();
+
+    try conn.set("borrowed_key", "borrowed", .{});
+    _ = try conn.del(&.{"borrowed_missing"});
+    {
+        var value = try conn.get("borrowed_key");
+        defer value.deinit();
+        try std.testing.expectEqualStrings("borrowed", value.value.?);
+    }
+    {
+        var value = try conn.get("borrowed_missing");
+        defer value.deinit();
+        try std.testing.expectEqual(null, value.value);
+    }
+
+    // A value longer than the read buffer is skipped.
+    const big: []const u8 = &@as([100]u8, @splat('x'));
+    try conn.set("borrowed_big", big, .{});
+    try std.testing.expectError(error.ValueTooLarge, conn.get("borrowed_big"));
+    const owned = (try conn.getAlloc(std.testing.allocator, "borrowed_big")).?;
+    defer std.testing.allocator.free(owned);
+    try std.testing.expectEqualStrings(big, owned);
+
+    // HGET in all three forms.
+    _ = try conn.hset("borrowed_hash", "f", "v");
+    {
+        var value = try conn.hget("borrowed_hash", "f");
+        defer value.deinit();
+        try std.testing.expectEqualStrings("v", value.value.?);
+    }
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("v", (try conn.hgetBuf(&buf, "borrowed_hash", "f")).?);
+    try std.testing.expectEqual(null, try conn.hgetBuf(&buf, "borrowed_hash", "missing"));
 }
 
 test "getBuf" {
@@ -610,10 +675,10 @@ test "hset/hget" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
 
-    const val = try conn.hget(arena.allocator(), "hash_hget", "field1");
+    const val = try conn.hgetAlloc(arena.allocator(), "hash_hget", "field1");
     try std.testing.expectEqualStrings("value1", val.?);
 
-    const missing = try conn.hget(arena.allocator(), "hash_hget", "nofield");
+    const missing = try conn.hgetAlloc(arena.allocator(), "hash_hget", "nofield");
     try std.testing.expect(missing == null);
 }
 
@@ -632,8 +697,8 @@ test "hmset" {
 
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings("v1", (try conn.hget(arena.allocator(), "hash_hmset", "f1")).?);
-    try std.testing.expectEqualStrings("v2", (try conn.hget(arena.allocator(), "hash_hmset", "f2")).?);
+    try std.testing.expectEqualStrings("v1", (try conn.hgetAlloc(arena.allocator(), "hash_hmset", "f1")).?);
+    try std.testing.expectEqualStrings("v2", (try conn.hgetAlloc(arena.allocator(), "hash_hmset", "f2")).?);
 }
 
 test "hdel" {
@@ -652,7 +717,7 @@ test "hdel" {
 
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expect((try conn.hget(arena.allocator(), "hash_hdel", "f1")) == null);
+    try std.testing.expect((try conn.hgetAlloc(arena.allocator(), "hash_hdel", "f1")) == null);
 }
 
 test "hexists" {
