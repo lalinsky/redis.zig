@@ -3,7 +3,6 @@ const Allocator = std.mem.Allocator;
 const Connection = @import("Connection.zig");
 const Pipeline = @import("Pipeline.zig");
 const Pool = @import("Pool.zig");
-const Protocol = @import("Protocol.zig");
 const Reply = @import("Reply.zig");
 
 const log = std.log.scoped(.redis);
@@ -25,11 +24,11 @@ pub const Options = struct {
     connect_timeout: std.Io.Timeout = .none,
     read_timeout: std.Io.Timeout = .none,
     write_timeout: std.Io.Timeout = .none,
-    /// How many times a command is sent again after it fails with any error
-    /// other than a Redis error reply, out of memory or a cancelation. The
-    /// command may already have run when the error happens, so a retry can
-    /// apply it twice, such as an INCR or an LPUSH. Set it to 0 if that is
-    /// not acceptable.
+    /// How many times a command is sent again on a new connection after its
+    /// connection broke (an error while reading or writing, other than a
+    /// cancelation). The command may already have run when the error
+    /// happens, so a retry can apply it twice, such as an INCR or an LPUSH.
+    /// Set it to 0 if that is not acceptable.
     retry_attempts: usize = 2,
     retry_interval: std.Io.Duration = .{ .nanoseconds = 0 },
 };
@@ -157,7 +156,10 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
         log.debug("{s}:{d} calling operation", .{ self.host, self.port });
         const result = @call(.auto, func, .{conn} ++ args) catch |err| {
             log.debug("{s}:{d} operation error: {}", .{ self.host, self.port, err });
-            ok = Protocol.isResumable(err);
+            // An error that left the connection in step with the server
+            // (a Redis error, out of memory, a value of the wrong type) is
+            // the command's answer. Only a broken connection is retried.
+            ok = !conn.broken;
             if (!ok and try self.retry(&attempts, "operation", err)) continue;
             return err;
         };
@@ -377,8 +379,9 @@ test "Client del" {
 }
 
 test "Client del/exists with too many keys" {
-    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
+    try client.ping();
 
     // Create array with 65 keys (exceeds the limit of 64)
     var keys: [65][]const u8 = undefined;
@@ -392,6 +395,41 @@ test "Client del/exists with too many keys" {
 
     const exists_result = client.exists(&keys);
     try std.testing.expectError(error.TooManyKeys, exists_result);
+
+    // Nothing was sent, so the connection went back to the pool.
+    try std.testing.expect(!client.pool.isEmpty());
+}
+
+test "Client closes the connection of a pipeline dropped with queued commands" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
+    defer client.deinit();
+    try client.set("client_pipe_drop", "1", .{});
+    try std.testing.expect(!client.pool.isEmpty());
+
+    {
+        var pipe = try client.pipeline();
+        defer pipe.deinit();
+        try pipe.incr("client_pipe_drop");
+        // Not executed.
+    }
+
+    // The queued command was never sent, but its bytes were in the
+    // connection's buffer, so the connection was closed.
+    try std.testing.expect(client.pool.isEmpty());
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("1", (try client.getBuf(&buf, "client_pipe_drop")).?);
+
+    {
+        var pipe = try client.pipeline();
+        defer pipe.deinit();
+        try pipe.incr("client_pipe_drop");
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const results = try pipe.exec(arena.allocator());
+        try std.testing.expectEqual(2, results[0].integer);
+    }
+    // An executed pipeline gives the connection back.
+    try std.testing.expect(!client.pool.isEmpty());
 }
 
 test "Client connection reused after RedisError" {
@@ -420,7 +458,7 @@ test "Client keeps the connection when getBuf runs out of space" {
     try client.set("client_getbuf_key", "0123456789", .{});
 
     var buf: [4]u8 = undefined;
-    try std.testing.expectError(error.OutOfMemory, client.getBuf(&buf, "client_getbuf_key"));
+    try std.testing.expectError(error.ValueTooLarge, client.getBuf(&buf, "client_getbuf_key"));
 
     // The value was skipped, so the connection went back to the pool.
     try std.testing.expect(!client.pool.isEmpty());

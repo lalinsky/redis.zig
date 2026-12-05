@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Protocol = @import("Protocol.zig");
+const protocol = @import("protocol.zig");
 const Pipeline = @import("Pipeline.zig");
 const Reply = @import("Reply.zig");
 
@@ -8,7 +8,7 @@ const Connection = @This();
 
 pub const max_keys = 64;
 
-pub const FieldValue = Protocol.FieldValue;
+pub const FieldValue = protocol.FieldValue;
 
 node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
@@ -18,8 +18,13 @@ reader: std.Io.net.Stream.Reader,
 writer: std.Io.net.Stream.Writer,
 read_buffer: []u8,
 write_buffer: []u8,
-/// Set while a `Reply` from `query` is reading from the connection.
+/// Set while a `Reply` is reading from the connection.
 reply_open: bool = false,
+/// Commands written by a `Pipeline` whose replies haven't been read yet.
+pipelined: usize = 0,
+/// Set when an error left the connection out of step with the server, such
+/// as a failed read or write. Commands then return `error.ConnectionBroken`.
+broken: bool = false,
 
 pub const Options = struct {
     read_buffer_size: usize = 4096,
@@ -29,7 +34,7 @@ pub const Options = struct {
     write_timeout: std.Io.Timeout = .none,
 };
 
-pub const Error = Protocol.Error;
+pub const Error = Reply.Error || std.Io.Writer.Error || std.Io.net.Stream.Writer.Error || error{ConnectionBroken};
 
 pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Options) !void {
     const stream = try (try std.Io.net.HostName.init(host)).connect(io, port, .{
@@ -80,10 +85,6 @@ pub fn close(self: *Connection) void {
     self.gpa.free(self.write_buffer);
 }
 
-pub fn protocol(self: *Connection) Protocol {
-    return .{ .reader = &self.reader.interface, .writer = &self.writer.interface };
-}
-
 pub fn pipeline(self: *Connection) Pipeline {
     std.debug.assert(!self.reply_open); // the last reply from query() wasn't closed
     return Pipeline.init(self, null);
@@ -103,12 +104,12 @@ pub fn pipeline(self: *Connection) Pipeline {
 /// more than one, or keep sending (the SUBSCRIBE family, MONITOR, SYNC),
 /// return `error.UnsupportedCommand` without being sent.
 pub fn query(self: *Connection, name: []const u8, args: []const []const u8) !Reply {
-    for (multi_reply_commands) |command| {
-        if (std.ascii.eqlIgnoreCase(name, command)) return error.UnsupportedCommand;
+    for (multi_reply_commands) |command_name| {
+        if (std.ascii.eqlIgnoreCase(name, command_name)) return error.UnsupportedCommand;
     }
-    try self.call(Protocol.writeNamedCommand, .{ name, args });
-    self.reply_open = true;
-    return .{ .reader = &self.reader.interface, .conn = self };
+    try self.begin();
+    protocol.writeNamedCommand(&self.writer.interface, name, args) catch |err| return self.writeFailed(err);
+    return self.send();
 }
 
 /// Commands after which the server sends more than one reply, or keeps
@@ -119,16 +120,47 @@ const multi_reply_commands = [_][]const u8{
     "MONITOR",     "SYNC",         "PSYNC",
 };
 
-fn call(self: *Connection, comptime func: anytype, args: anytype) !Payload(@TypeOf(func)) {
-    std.debug.assert(!self.reply_open); // the last reply from query() wasn't closed
-    const p = self.protocol();
-    return @call(.auto, func, .{p} ++ args) catch |err| {
-        switch (err) {
-            error.ReadFailed => return self.reader.err orelse error.ReadFailed,
-            error.WriteFailed => return self.writer.err orelse error.WriteFailed,
-            else => return err,
-        }
+/// Check that a command can be sent now.
+fn begin(self: *Connection) error{ConnectionBroken}!void {
+    std.debug.assert(!self.reply_open); // the last Reply wasn't closed with deinit
+    std.debug.assert(self.pipelined == 0); // a Pipeline has commands that weren't executed
+    if (self.broken) return error.ConnectionBroken;
+}
+
+/// Flush the written command and return a cursor over its reply.
+fn send(self: *Connection) Error!Reply {
+    self.writer.interface.flush() catch |err| return self.writeFailed(err);
+    return self.openReply();
+}
+
+/// A cursor over the next reply on the connection, for a command that was
+/// already sent (used by `Pipeline`). `Reply.deinit` marks the connection
+/// broken if the reply couldn't be read to its end.
+pub fn openReply(self: *Connection) Reply {
+    self.reply_open = true;
+    return .{ .reader = &self.reader.interface, .conn = self };
+}
+
+/// Mark the connection broken after a failed write, which may have sent
+/// part of a command, and return the connection's own error (used by
+/// `Pipeline`).
+pub fn writeFailed(self: *Connection, err: std.Io.Writer.Error) Error {
+    self.broken = true;
+    // Queued pipeline commands won't get their replies read.
+    self.pipelined = 0;
+    return switch (err) {
+        error.WriteFailed => self.writer.err orelse error.WriteFailed,
     };
+}
+
+/// Send a command and read its reply with `readFn(reply, extra...)`. The
+/// rest of the reply is skipped, also after an error.
+fn command(self: *Connection, args: []const []const u8, comptime readFn: anytype, extra: anytype) !Payload(@TypeOf(readFn)) {
+    try self.begin();
+    protocol.writeCommand(&self.writer.interface, args) catch |err| return self.writeFailed(err);
+    var r = try self.send();
+    defer r.deinit();
+    return @call(.auto, readFn, .{&r} ++ extra);
 }
 
 fn Payload(comptime F: type) type {
@@ -140,23 +172,22 @@ fn Payload(comptime F: type) type {
 
 /// GET key - Get the value of a key
 pub fn get(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.call(Protocol.execBulkStringAlloc, .{ allocator, &.{ "GET", key } });
+    return self.command(&.{ "GET", key }, protocol.readBulk, .{allocator});
 }
 
 /// GET key - Get the value of a key into `buf`
 ///
-/// Returns `error.OutOfMemory` if the value doesn't fit. The value is
+/// Returns `error.ValueTooLarge` if the value doesn't fit. The value is
 /// skipped, so the connection stays usable.
 pub fn getBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
-    var fba: std.heap.FixedBufferAllocator = .init(buf);
-    return self.get(fba.allocator(), key);
+    return self.command(&.{ "GET", key }, protocol.readBulkBuf, .{buf});
 }
 
 /// SET key value [EX seconds] - Set the string value of a key
 pub fn set(self: *Connection, key: []const u8, value: []const u8, opts: SetOpts) !void {
     var ex_buf: [32]u8 = undefined;
     var cmd = opts.buildArgs(key, value, &ex_buf);
-    try self.call(Protocol.execOkOrNil, .{cmd.args[0..cmd.len]});
+    try self.command(cmd.args[0..cmd.len], protocol.readOkOrNil, .{});
 }
 
 pub const SetOpts = struct {
@@ -207,44 +238,44 @@ pub fn del(self: *Connection, keys: []const []const u8) !i64 {
     var args_buf: [max_keys + 1][]const u8 = undefined;
     args_buf[0] = "DEL";
     @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    return self.call(Protocol.execInteger, .{args_buf[0 .. 1 + keys.len]});
+    return self.command(args_buf[0 .. 1 + keys.len], Reply.readInteger, .{});
 }
 
 /// INCR key - Increment the integer value of a key by one
 pub fn incr(self: *Connection, key: []const u8) !i64 {
-    return self.call(Protocol.execInteger, .{&.{ "INCR", key }});
+    return self.command(&.{ "INCR", key }, Reply.readInteger, .{});
 }
 
 /// INCRBY key increment - Increment the integer value of a key by the given amount
 pub fn incrBy(self: *Connection, key: []const u8, delta: i64) !i64 {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
-    return self.call(Protocol.execInteger, .{&.{ "INCRBY", key, delta_str }});
+    return self.command(&.{ "INCRBY", key, delta_str }, Reply.readInteger, .{});
 }
 
 /// DECR key - Decrement the integer value of a key by one
 pub fn decr(self: *Connection, key: []const u8) !i64 {
-    return self.call(Protocol.execInteger, .{&.{ "DECR", key }});
+    return self.command(&.{ "DECR", key }, Reply.readInteger, .{});
 }
 
 /// DECRBY key decrement - Decrement the integer value of a key by the given amount
 pub fn decrBy(self: *Connection, key: []const u8, delta: i64) !i64 {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
-    return self.call(Protocol.execInteger, .{&.{ "DECRBY", key, delta_str }});
+    return self.command(&.{ "DECRBY", key, delta_str }, Reply.readInteger, .{});
 }
 
 /// EXPIRE key seconds - Set a timeout on key
 pub fn expire(self: *Connection, key: []const u8, seconds: u32) !bool {
     var seconds_buf: [32]u8 = undefined;
     const seconds_str = std.fmt.bufPrint(&seconds_buf, "{d}", .{seconds}) catch unreachable;
-    const result = try self.call(Protocol.execInteger, .{&.{ "EXPIRE", key, seconds_str }});
+    const result = try self.command(&.{ "EXPIRE", key, seconds_str }, Reply.readInteger, .{});
     return result == 1;
 }
 
 /// TTL key - Get the time to live for a key in seconds
 pub fn ttl(self: *Connection, key: []const u8) !i64 {
-    return self.call(Protocol.execInteger, .{&.{ "TTL", key }});
+    return self.command(&.{ "TTL", key }, Reply.readInteger, .{});
 }
 
 /// EXISTS key [key ...] - Determine if keys exist
@@ -253,19 +284,19 @@ pub fn exists(self: *Connection, keys: []const []const u8) !i64 {
     var args_buf: [max_keys + 1][]const u8 = undefined;
     args_buf[0] = "EXISTS";
     @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    return self.call(Protocol.execInteger, .{args_buf[0 .. 1 + keys.len]});
+    return self.command(args_buf[0 .. 1 + keys.len], Reply.readInteger, .{});
 }
 
 // --- Hash commands ---
 
 /// HGET key field - Get the value of a hash field
 pub fn hget(self: *Connection, allocator: Allocator, key: []const u8, field: []const u8) !?[]u8 {
-    return self.call(Protocol.execBulkStringAlloc, .{ allocator, &.{ "HGET", key, field } });
+    return self.command(&.{ "HGET", key, field }, protocol.readBulk, .{allocator});
 }
 
 /// HSET key field value - Set a hash field, returns number of new fields added
 pub fn hset(self: *Connection, key: []const u8, field: []const u8, value: []const u8) !i64 {
-    return self.call(Protocol.execInteger, .{&.{ "HSET", key, field, value }});
+    return self.command(&.{ "HSET", key, field, value }, Reply.readInteger, .{});
 }
 
 /// HSET key field value [field value ...] - Set multiple hash fields
@@ -278,7 +309,7 @@ pub fn hmset(self: *Connection, key: []const u8, fields: []const FieldValue) !i6
         args_buf[2 + i * 2] = fv.field;
         args_buf[2 + i * 2 + 1] = fv.value;
     }
-    return self.call(Protocol.execInteger, .{args_buf[0 .. 2 + fields.len * 2]});
+    return self.command(args_buf[0 .. 2 + fields.len * 2], Reply.readInteger, .{});
 }
 
 /// HDEL key field [field ...] - Delete one or more hash fields
@@ -288,40 +319,40 @@ pub fn hdel(self: *Connection, key: []const u8, fields: []const []const u8) !i64
     args_buf[0] = "HDEL";
     args_buf[1] = key;
     @memcpy(args_buf[2 .. 2 + fields.len], fields);
-    return self.call(Protocol.execInteger, .{args_buf[0 .. 2 + fields.len]});
+    return self.command(args_buf[0 .. 2 + fields.len], Reply.readInteger, .{});
 }
 
 /// HEXISTS key field - Determine if a hash field exists
 pub fn hexists(self: *Connection, key: []const u8, field: []const u8) !bool {
-    const result = try self.call(Protocol.execInteger, .{&.{ "HEXISTS", key, field }});
+    const result = try self.command(&.{ "HEXISTS", key, field }, Reply.readInteger, .{});
     return result == 1;
 }
 
 /// HLEN key - Get the number of fields in a hash
 pub fn hlen(self: *Connection, key: []const u8) !i64 {
-    return self.call(Protocol.execInteger, .{&.{ "HLEN", key }});
+    return self.command(&.{ "HLEN", key }, Reply.readInteger, .{});
 }
 
 /// HINCRBY key field increment - Increment the integer value of a hash field
 pub fn hincrby(self: *Connection, key: []const u8, field: []const u8, delta: i64) !i64 {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
-    return self.call(Protocol.execInteger, .{&.{ "HINCRBY", key, field, delta_str }});
+    return self.command(&.{ "HINCRBY", key, field, delta_str }, Reply.readInteger, .{});
 }
 
 /// HGETALL key - Get all fields and values in a hash
 pub fn hgetall(self: *Connection, allocator: Allocator, key: []const u8) ![]FieldValue {
-    return self.call(Protocol.execFieldPairsAlloc, .{ allocator, &.{ "HGETALL", key } });
+    return self.command(&.{ "HGETALL", key }, protocol.readFieldPairs, .{allocator});
 }
 
 /// HKEYS key - Get all field names in a hash
 pub fn hkeys(self: *Connection, allocator: Allocator, key: []const u8) ![][]u8 {
-    return self.call(Protocol.execBulkStringArrayAlloc, .{ allocator, &.{ "HKEYS", key } });
+    return self.command(&.{ "HKEYS", key }, protocol.readStrings, .{allocator});
 }
 
 /// HVALS key - Get all values in a hash
 pub fn hvals(self: *Connection, allocator: Allocator, key: []const u8) ![][]u8 {
-    return self.call(Protocol.execBulkStringArrayAlloc, .{ allocator, &.{ "HVALS", key } });
+    return self.command(&.{ "HVALS", key }, protocol.readStrings, .{allocator});
 }
 
 /// HMGET key field [field ...] - Get the values of multiple hash fields
@@ -331,24 +362,24 @@ pub fn hmget(self: *Connection, allocator: Allocator, key: []const u8, fields: [
     args_buf[0] = "HMGET";
     args_buf[1] = key;
     @memcpy(args_buf[2 .. 2 + fields.len], fields);
-    return self.call(Protocol.execOptBulkStringArrayAlloc, .{ allocator, args_buf[0 .. 2 + fields.len] });
+    return self.command(args_buf[0 .. 2 + fields.len], protocol.readOptStrings, .{allocator});
 }
 
 // --- Server commands ---
 
 /// PING - Ping the server
 pub fn ping(self: *Connection) !void {
-    try self.call(Protocol.execSimpleString, .{&.{"PING"}});
+    try self.command(&.{"PING"}, protocol.readOk, .{});
 }
 
 /// FLUSHDB - Remove all keys from the current database
 pub fn flushDB(self: *Connection) !void {
-    try self.call(Protocol.execSimpleString, .{&.{"FLUSHDB"}});
+    try self.command(&.{"FLUSHDB"}, protocol.readOk, .{});
 }
 
 /// DBSIZE - Return the number of keys in the current database
 pub fn dbSize(self: *Connection) !i64 {
-    return self.call(Protocol.execInteger, .{&.{"DBSIZE"}});
+    return self.command(&.{"DBSIZE"}, Reply.readInteger, .{});
 }
 
 // --- Tests ---
@@ -381,7 +412,7 @@ test "getBuf" {
 
     // A value that doesn't fit is skipped and the connection stays usable.
     var small: [9]u8 = undefined;
-    try std.testing.expectError(error.OutOfMemory, conn.getBuf(&small, "getbuf_key"));
+    try std.testing.expectError(error.ValueTooLarge, conn.getBuf(&small, "getbuf_key"));
     try conn.ping();
 }
 
@@ -447,6 +478,10 @@ test "canceling while a reply is skipped re-arms the cancelation" {
     try io.sleep(.fromMilliseconds(100), .awake);
     try std.testing.expectError(error.Canceled, future.cancel(io));
     try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+
+    // The rest of the reply wasn't read, so the connection can't be used.
+    try std.testing.expect(conn.broken);
+    try std.testing.expectError(error.ConnectionBroken, conn.ping());
 }
 
 test "get non-existent key returns null" {

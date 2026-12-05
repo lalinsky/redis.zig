@@ -61,7 +61,7 @@ If the allocator runs out of memory, the command returns `error.OutOfMemory`
 and the rest of the reply is skipped, so the connection stays usable.
 
 `getBuf(buf, key)` reads a value into a buffer you provide. It returns
-`error.OutOfMemory` if the value doesn't fit.
+`error.ValueTooLarge` if the value doesn't fit.
 
 ### String Commands
 
@@ -127,7 +127,8 @@ for (0..len) |_| {
 - A Redis error reply returns `error.RedisError` from a typed read, such as
   `readString` or `readInteger`, also for an element inside an array.
   Reading can continue with the next value. `readValue(allocator)` doesn't
-  return the error; it gives a `Value` with the `err` tag instead.
+  return the error; it gives a `redis.Value` with the `err` tag instead.
+  Free the value with `value.deinit(allocator)`.
 
 Commands that change the state of the connection they run on, such as
 MULTI/EXEC, WATCH, SELECT, SUBSCRIBE, MONITOR, HELLO, AUTH and CLIENT, need a
@@ -141,16 +142,28 @@ sending (the SUBSCRIBE and UNSUBSCRIBE families, MONITOR, SYNC), aren't
 supported until there's an API for them: they are a compile error on
 `Client.query`, and `Connection.query` returns `error.UnsupportedCommand`.
 
-Commands that fail with any error other than a Redis error reply, out of
-memory or a cancelation are retried on a new connection (`retry_attempts`,
-2 by default). The command may already have run, so a retry can apply it
-twice. Set `retry_attempts = 0` where that matters.
+### Errors and Retries
+
+An error that leaves the connection in step with the server, such as a Redis
+error reply, running out of memory or a value of the wrong type, is returned
+and the connection stays usable. An error while reading or writing, after
+which the rest of a reply is unknown, breaks the connection. On `Client`, a
+broken connection is closed and the command is retried on a new one
+(`retry_attempts`, 2 by default), unless the task was canceled. Pipelines
+aren't retried, and `query` is retried only until its reply starts to
+arrive. The command may already have run, so a retry can apply it twice.
+Set `retry_attempts = 0` where that matters. On a dedicated `Connection`,
+commands then return `error.ConnectionBroken`; close it and connect again.
 
 ### Pipelining
 
 Queue commands on a `Pipeline` and send them together with
 `exec(allocator)`. It returns one `Pipeline.Result` per command. With an
 arena, free the arena; otherwise use `Pipeline.freeResults`.
+
+Until `exec` reads the replies, the connection can't run other commands. A
+pipeline dropped with commands still queued breaks its connection, since
+part of them may already be sent.
 
 ### Server Commands
 
@@ -193,7 +206,6 @@ zig build run
 
 ## Roadmap
 
-- [ ] Pipelining support
 - [ ] Pub/Sub support
 - [ ] Transaction support (MULTI/EXEC)
 - [ ] Data structure commands (lists, sets, hashes)
