@@ -2,9 +2,10 @@
 //!
 //! A reply is a tree: arrays contain values, which can be arrays again. The
 //! cursor reads it value by value. Strings are borrowed from the connection's
-//! read buffer and stay valid until the next read from the cursor, so a
-//! borrowed string can be at most as long as the read buffer. Use
-//! `readStringAlloc` for values that may be longer, or that need to be kept.
+//! read buffer and stay valid until the next call on the cursor, including
+//! `peekKind`, which may have to refill the buffer. A borrowed string can be
+//! at most as long as the read buffer. Use `readStringAlloc` for values that
+//! may be longer, or that need to be kept.
 //!
 //! The cursor counts the values it hasn't read yet. `finish` (called by
 //! `deinit`) skips them, so the caller can stop reading at any point and the
@@ -58,8 +59,9 @@ const Header = union(enum) {
     err: []const u8,
     integer: i64,
     bulk_string: usize,
-    nil,
+    nil_string,
     array: usize,
+    nil_array,
 };
 
 pub fn init(reader: *std.Io.Reader) Reply {
@@ -91,8 +93,11 @@ pub fn done(self: *const Reply) bool {
     return self.remaining == 0;
 }
 
-/// Return the type of the next value without reading it. A nil bulk string
-/// is `.bulk_string` and a nil array is `.array`.
+/// Return the type of the next value without consuming it. A nil bulk
+/// string is `.bulk_string` and a nil array is `.array`.
+///
+/// This may refill the read buffer, so it invalidates borrowed strings like
+/// any other call on the cursor.
 pub fn peekKind(self: *Reply) Error!Kind {
     if (self.broken) return error.ProtocolError;
     if (self.remaining == 0) return error.EndOfReply;
@@ -113,7 +118,7 @@ pub fn peekKind(self: *Reply) Error!Kind {
 pub fn readArray(self: *Reply) Error!?usize {
     return switch (try self.nextHeader()) {
         .array => |len| len,
-        .nil => null,
+        .nil_array => null,
         .err => error.RedisError,
         else => |header| self.unexpected(header),
     };
@@ -124,7 +129,7 @@ pub fn readString(self: *Reply) Error!?[]const u8 {
     return switch (try self.nextHeader()) {
         .bulk_string => |len| try self.borrowBody(len),
         .simple_string => |s| s,
-        .nil => null,
+        .nil_string => null,
         .err => error.RedisError,
         else => |header| self.unexpected(header),
     };
@@ -143,7 +148,7 @@ pub fn readStringAlloc(self: *Reply, allocator: Allocator) (Error || error{OutOf
             self.settle() catch |err| return self.fail(err);
             return buf;
         },
-        .nil => null,
+        .nil_string => null,
         .err => error.RedisError,
         else => |header| self.unexpected(header),
     };
@@ -244,8 +249,8 @@ fn readHeader(self: *Reply) Error!Header {
         '+' => .{ .simple_string = data },
         '-' => .{ .err = data },
         ':' => .{ .integer = try std.fmt.parseInt(i64, data, 10) },
-        '$' => if (try parseLength(data)) |len| .{ .bulk_string = len } else .nil,
-        '*' => if (try parseLength(data)) |n| .{ .array = n } else .nil,
+        '$' => if (try parseLength(data)) |len| .{ .bulk_string = len } else .nil_string,
+        '*' => if (try parseLength(data)) |n| .{ .array = n } else .nil_array,
         else => return error.ProtocolError,
     };
 
@@ -263,7 +268,7 @@ fn parseLength(data: []const u8) Error!?usize {
     const len = try std.fmt.parseInt(i64, data, 10);
     if (len == -1) return null;
     if (len < 0) return error.ProtocolError;
-    return @intCast(len);
+    return std.math.cast(usize, len) orelse error.Overflow;
 }
 
 /// Return the body of the bulk string whose header was just read, without
@@ -411,4 +416,23 @@ test "a broken terminator breaks the reply" {
     try std.testing.expectError(error.ProtocolError, reply.readString());
     try std.testing.expect(reply.broken);
     try std.testing.expectError(error.ProtocolError, reply.finish());
+}
+
+test "a nil string and a nil array are different types" {
+    var reader: std.Io.Reader = .fixed("*2\r\n$-1\r\n*-1\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    try std.testing.expectError(error.UnexpectedType, reply.readArray());
+    try std.testing.expectError(error.UnexpectedType, reply.readString());
+    try std.testing.expect(reply.done());
+}
+
+test "a length that doesn't fit in usize is an error" {
+    var reader: std.Io.Reader = .fixed("$5000000000\r\n");
+    var reply: Reply = .init(&reader);
+
+    // On 64-bit targets the length fits, but the value can't be borrowed.
+    const expected = if (@sizeOf(usize) >= 8) error.ValueTooLarge else error.Overflow;
+    try std.testing.expectError(expected, reply.readString());
 }

@@ -85,6 +85,7 @@ pub fn protocol(self: *Connection) Protocol {
 }
 
 pub fn pipeline(self: *Connection) Pipeline {
+    std.debug.assert(!self.reply_open); // the last reply from query() wasn't closed
     return Pipeline.init(self, null);
 }
 
@@ -93,8 +94,11 @@ pub fn pipeline(self: *Connection) Pipeline {
 /// Values read from the cursor are borrowed from the connection's read
 /// buffer. The connection can't send other commands until the reply is
 /// closed with `Reply.deinit`, which skips whatever wasn't read.
-pub fn query(self: *Connection, args: []const []const u8) !Reply {
-    try self.call(Protocol.writeCommand, .{args});
+///
+/// Unlike `Client.query`, any command can be sent here, including ones that
+/// change the connection's state, such as MULTI, SELECT or SUBSCRIBE.
+pub fn query(self: *Connection, name: []const u8, args: []const []const u8) !Reply {
+    try self.call(Protocol.writeNamedCommand, .{ name, args });
     self.reply_open = true;
     return .{ .reader = &self.reader.interface, .conn = self };
 }
@@ -374,7 +378,7 @@ test "query" {
     try conn.set("query_b", "two", .{});
 
     {
-        var reply = try conn.query(&.{ "MGET", "query_a", "query_missing", "query_b" });
+        var reply = try conn.query("MGET", &.{ "query_a", "query_missing", "query_b" });
         defer reply.deinit();
 
         try std.testing.expectEqual(3, try reply.readArray());
@@ -386,7 +390,7 @@ test "query" {
 
     {
         // A Redis error reply is read like any other value.
-        var reply = try conn.query(&.{ "INCR", "query_b" });
+        var reply = try conn.query("INCR", &.{"query_b"});
         defer reply.deinit();
         try std.testing.expectError(error.RedisError, reply.readInteger());
     }

@@ -94,11 +94,11 @@ and the rest of the reply is skipped, so the connection stays usable.
 
 ### Query Cursor
 
-`query(args)` sends any command and returns a `redis.Reply` cursor that
+`query(name, args)` sends a command and returns a `redis.Reply` cursor that
 reads the reply straight from the connection, without allocating:
 
 ```zig
-var reply = try client.query(&.{ "MGET", "a", "b", "c" });
+var reply = try client.query("MGET", &.{ "a", "b", "c" });
 defer reply.deinit();
 
 const len = try reply.readArray() orelse return;
@@ -110,10 +110,12 @@ for (0..len) |_| {
 ```
 
 - Strings are borrowed from the connection's read buffer and stay valid
-  until the next read from the cursor, so they can be at most
-  `read_buffer_size` bytes long. Longer values return `error.ValueTooLarge`.
-  Use `readStringAlloc(allocator)` to copy a value, or to read one of any
-  size.
+  until the next call on the cursor, `peekKind` included. They can be at
+  most `read_buffer_size` bytes long. A longer one returns
+  `error.ValueTooLarge` and is skipped, so where values may be long, read
+  them with `readStringAlloc(allocator)` from the start. It copies the value
+  and has no length limit. Status and error lines always have to fit in the
+  read buffer.
 - `readArray()` returns the number of items that follow. Read them one by
   one with `readString`, `readInteger`, `readArray` and so on, or skip one
   with `skipValue`. `peekKind()` tells what kind of value comes next, for
@@ -122,6 +124,13 @@ for (0..len) |_| {
   wasn't read, so you can stop reading at any point.
 - A Redis error reply returns `error.RedisError` from the read, also for an
   element inside an array. Reading can continue with the next value.
+
+Commands that change the state of the connection they run on, such as
+MULTI/EXEC, WATCH, SELECT, SUBSCRIBE, MONITOR, HELLO, AUTH and CLIENT, need a
+dedicated `Connection`. On `Client`, connections are shared through the pool,
+so `client.query` with one of these is a compile error. For the same
+reason, `client.query` needs a command name known at compile time.
+`Connection.query` accepts any command, including names chosen at runtime.
 
 ### Pipelining
 

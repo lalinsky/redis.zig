@@ -75,11 +75,21 @@ pub const Value = union(enum) {
 /// Write a RESP command as an array of bulk strings without flushing
 pub fn writeCommandNoFlush(self: Protocol, args: []const []const u8) Error!void {
     try self.writer.print("*{d}\r\n", .{args.len});
-    for (args) |arg| {
-        try self.writer.print("${d}\r\n", .{arg.len});
-        try self.writer.writeAll(arg);
-        try self.writer.writeAll("\r\n");
-    }
+    for (args) |arg| try self.writeBulkString(arg);
+}
+
+/// Write a command given as its name and arguments, and flush
+pub fn writeNamedCommand(self: Protocol, name: []const u8, args: []const []const u8) Error!void {
+    try self.writer.print("*{d}\r\n", .{1 + args.len});
+    try self.writeBulkString(name);
+    for (args) |arg| try self.writeBulkString(arg);
+    try self.writer.flush();
+}
+
+fn writeBulkString(self: Protocol, value: []const u8) Error!void {
+    try self.writer.print("${d}\r\n", .{value.len});
+    try self.writer.writeAll(value);
+    try self.writer.writeAll("\r\n");
 }
 
 /// Write a RESP command as an array of bulk strings and flush

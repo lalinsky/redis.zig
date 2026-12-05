@@ -66,6 +66,16 @@ pub fn pipeline(self: *Client) !Pipeline {
     return Pipeline.init(conn, &self.pool);
 }
 
+/// Commands that change the state of the connection they run on. Pooled
+/// connections are shared, so these need a dedicated `Connection`. The list
+/// can't be complete; the rule is what matters.
+const stateful_commands = [_][]const u8{
+    "MULTI",  "EXEC",      "DISCARD",    "WATCH",      "UNWATCH",
+    "SELECT", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "MONITOR",
+    "HELLO",  "AUTH",      "RESET",      "CLIENT",     "QUIT",
+    "SYNC",   "PSYNC",     "REPLCONF",
+};
+
 /// Send a command and return a cursor over its reply.
 ///
 /// The cursor holds a connection from the pool until `Reply.deinit`, which
@@ -73,9 +83,24 @@ pub fn pipeline(self: *Client) !Pipeline {
 /// the cursor are borrowed from the connection's read buffer, so they can be
 /// at most `Options.read_buffer_size` bytes long.
 ///
+/// The command name has to be known at compile time. Commands that change
+/// the connection's state (MULTI, SELECT, SUBSCRIBE and others) would leave
+/// that state on a connection the pool hands out again, so they are a
+/// compile error here. Run them, or commands whose name is only known at
+/// runtime, on a dedicated `Connection`.
+///
 /// The command is retried like any other until its reply starts arriving.
 /// Errors while reading the reply are returned by the cursor.
-pub fn query(self: *Client, args: []const []const u8) !Reply {
+pub fn query(self: *Client, comptime name: []const u8, args: []const []const u8) !Reply {
+    comptime for (stateful_commands) |command| {
+        if (std.ascii.eqlIgnoreCase(name, command)) {
+            @compileError("redis: " ++ name ++ " changes the connection's state, so it can't run on a pooled connection. Use a dedicated Connection.");
+        }
+    };
+    return self.queryPooled(name, args);
+}
+
+fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply {
     var attempts: usize = 0;
     while (true) {
         const conn = self.pool.acquire() catch |err| {
@@ -94,7 +119,7 @@ pub fn query(self: *Client, args: []const []const u8) !Reply {
             return err;
         };
 
-        if (startQuery(conn, args)) |reply| {
+        if (startQuery(conn, name, args)) |reply| {
             var result = reply;
             result.pool = &self.pool;
             return result;
@@ -119,8 +144,8 @@ pub fn query(self: *Client, args: []const []const u8) !Reply {
 
 /// Send the command and wait for its reply to start, so a stale connection
 /// is noticed while the command can still be retried.
-fn startQuery(conn: *Connection, args: []const []const u8) !Reply {
-    var reply = try conn.query(args);
+fn startQuery(conn: *Connection, name: []const u8, args: []const []const u8) !Reply {
+    var reply = try conn.query(name, args);
     errdefer conn.reply_open = false;
     _ = try reply.peekKind();
     return reply;
@@ -422,7 +447,7 @@ test "Client query returns the connection when the reply is closed early" {
     try client.set("client_query_b", "2", .{});
 
     {
-        var reply = try client.query(&.{ "MGET", "client_query_a", "client_query_missing", "client_query_b" });
+        var reply = try client.query("MGET", &.{ "client_query_a", "client_query_missing", "client_query_b" });
         defer reply.deinit();
 
         try std.testing.expect(client.pool.isEmpty());
