@@ -153,6 +153,42 @@ pub fn readString(self: *Reply) Error!?[]const u8 {
     };
 }
 
+/// Read two strings, both borrowed until the next call on the cursor, such
+/// as a field and its value. Neither may be nil.
+///
+/// Both strings, with their headers, have to fit in the read buffer
+/// together. If they don't, this returns `error.ValueTooLarge` and leaves
+/// both unread, so they can be read with `readStringAlloc` instead. After
+/// any other error that leaves the cursor in step, both are consumed.
+pub fn readStringPair(self: *Reply) Error![2][]const u8 {
+    try self.checkPairFits();
+    const first = self.readString() catch |err| return self.pairFailed(Error, err);
+    const a = first orelse return self.pairFailed(Error, error.UnexpectedType);
+    const b = try self.readString() orelse return error.UnexpectedType;
+    return .{ a, b };
+}
+
+/// Read two strings into memory from `allocator`, such as a field and its
+/// value. Neither may be nil. After an error that leaves the cursor in step,
+/// both are consumed.
+pub fn readStringPairAlloc(self: *Reply, allocator: Allocator) (Error || error{OutOfMemory})![2][]u8 {
+    const E = Error || error{OutOfMemory};
+    const first = self.readStringAlloc(allocator) catch |err| return self.pairFailed(E, err);
+    const a = first orelse return self.pairFailed(E, error.UnexpectedType);
+    errdefer allocator.free(a);
+    const b = try self.readStringAlloc(allocator) orelse return error.UnexpectedType;
+    return .{ a, b };
+}
+
+/// After the first string of a pair failed, skip the second one too, so the
+/// next pair starts at the right place.
+fn pairFailed(self: *Reply, comptime E: type, err: E) E {
+    // ValueTooLarge consumed nothing, so there is nothing to skip.
+    if (err == error.ValueTooLarge) return err;
+    if (!self.broken and self.remaining > 0) try self.skipValue();
+    return err;
+}
+
 /// Read a string into `buf` and return the part of `buf` it fills. Returns
 /// null for nil.
 ///
@@ -337,6 +373,45 @@ fn checkFits(self: *Reply, max: usize) Error!void {
         else => return,
     };
     if (len > max) return error.ValueTooLarge;
+}
+
+/// Return `error.ValueTooLarge`, without consuming anything, if the next two
+/// values don't fit in the read buffer together. Otherwise make sure both
+/// are buffered, so reading the second can't move the first. Anything
+/// malformed is left for the reads to report.
+fn checkPairFits(self: *Reply) Error!void {
+    if (self.broken) return error.ProtocolError;
+    if (self.remaining < 2) return;
+    self.settle() catch |err| return self.fail(err);
+    const capacity = self.reader.buffer.len;
+    // The end of what was checked so far, counted from the read position.
+    var end: usize = 0;
+    for (0..2) |_| {
+        const line_end = try self.peekLine(end) orelse return error.ValueTooLarge;
+        const line = self.reader.buffered()[end..line_end];
+        end = line_end;
+        if (line.len < 3 or line[line.len - 2] != '\r') return;
+        if (line[0] == '$') {
+            const len = (parseLength(line[1 .. line.len - 2]) catch return) orelse return;
+            if (len > capacity) return error.ValueTooLarge;
+            end += len + 2;
+        }
+        if (end > capacity) return error.ValueTooLarge;
+    }
+    _ = self.reader.peek(end) catch |err| return self.fail(err);
+}
+
+/// Return the end of the line that starts `start` bytes after the read
+/// position, filling the buffer as needed, or null if it doesn't fit.
+fn peekLine(self: *Reply, start: usize) Error!?usize {
+    while (true) {
+        const data = self.reader.buffered();
+        if (start < data.len) {
+            if (std.mem.indexOfScalarPos(u8, data, start, '\n')) |i| return i + 1;
+        }
+        if (data.len == self.reader.buffer.len) return null;
+        self.reader.fillMore() catch |err| return self.fail(err);
+    }
 }
 
 /// Discard the rest of the last bulk string and check its terminator.
@@ -550,6 +625,109 @@ test "a broken terminator breaks the reply" {
     try std.testing.expectError(error.ProtocolError, reply.readString());
     try std.testing.expect(reply.broken);
     try std.testing.expectError(error.ProtocolError, reply.finish());
+}
+
+test "readStringPair borrows both strings at once" {
+    // Each pair is 20 bytes on the wire, exactly the size of the buffer, and
+    // the data arrives 7 bytes at a time, so the buffer has to be refilled
+    // and moved in the middle of each pair.
+    var buffer: [20]u8 = undefined;
+    const pair = "$4\r\nname\r\n$4\r\nbob!\r\n";
+    var source: std.testing.Reader = .init(&buffer, &.{
+        .{ .buffer = "*8\r\n" ++ pair ++ pair ++ pair ++ pair ++ ":7\r\n" },
+    });
+    source.artificial_limit = .limited(7);
+    var reply: Reply = .init(&source.interface);
+
+    try std.testing.expectEqual(8, try reply.readArray());
+    for (0..4) |_| {
+        const field, const value = try reply.readStringPair();
+        try std.testing.expectEqualStrings("name", field);
+        try std.testing.expectEqualStrings("bob!", value);
+    }
+    try std.testing.expect(reply.done());
+    try reply.finish();
+
+    var next_reply: Reply = .init(&source.interface);
+    try std.testing.expectEqual(7, try next_reply.readInteger());
+}
+
+test "readStringPair leaves a pair that doesn't fit" {
+    var buffer: [16]u8 = undefined;
+    var source: std.testing.Reader = .init(&buffer, &.{
+        .{ .buffer = "*4\r\n$3\r\nkey\r\n$9\r\n123456789\r\n$1\r\na\r\n$1\r\nb\r\n" },
+    });
+    var reply: Reply = .init(&source.interface);
+
+    _ = try reply.readArray();
+    // Each string fits on its own, but not both together.
+    try std.testing.expectError(error.ValueTooLarge, reply.readStringPair());
+    try std.testing.expect(!reply.broken);
+    const field = (try reply.readStringAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(field);
+    const value = (try reply.readStringAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(value);
+    try std.testing.expectEqualStrings("key", field);
+    try std.testing.expectEqualStrings("123456789", value);
+
+    const a, const b = try reply.readStringPair();
+    try std.testing.expectEqualStrings("a", a);
+    try std.testing.expectEqualStrings("b", b);
+    try std.testing.expect(reply.done());
+}
+
+test "readStringPair leaves a single value that doesn't fit" {
+    var buffer: [8]u8 = undefined;
+    var source: std.testing.Reader = .init(&buffer, &.{
+        .{ .buffer = "*1\r\n$10\r\n0123456789\r\n" },
+    });
+    var reply: Reply = .init(&source.interface);
+
+    _ = try reply.readArray();
+    try std.testing.expectError(error.ValueTooLarge, reply.readStringPair());
+    try std.testing.expect(!reply.done());
+    const owned = (try reply.readStringAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(owned);
+    try std.testing.expectEqualStrings("0123456789", owned);
+}
+
+test "readStringPair consumes the whole pair after an error" {
+    var reader: std.Io.Reader = .fixed("*8\r\n$-1\r\n$1\r\nx\r\n-ERR no\r\n$1\r\ny\r\n$1\r\nz\r\n:1\r\n$1\r\na\r\n$1\r\nb\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    try std.testing.expectError(error.UnexpectedType, reply.readStringPair());
+    try std.testing.expectError(error.RedisError, reply.readStringPair());
+    try std.testing.expectError(error.UnexpectedType, reply.readStringPair());
+    const a, const b = try reply.readStringPair();
+    try std.testing.expectEqualStrings("a", a);
+    try std.testing.expectEqualStrings("b", b);
+    try std.testing.expect(reply.done());
+}
+
+test "readStringPairAlloc consumes the whole pair after an error" {
+    const data = "*6\r\n$-1\r\n$1\r\nx\r\n$3\r\nkey\r\n$5\r\nvalue\r\n$1\r\na\r\n$1\r\nb\r\n";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var reader: std.Io.Reader = .fixed(data);
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var reply: Reply = .init(&reader);
+        _ = try reply.readArray();
+        try std.testing.expectError(error.UnexpectedType, reply.readStringPairAlloc(failing.allocator()));
+
+        // The second pair may fail on either allocation; the third must
+        // still be read in step.
+        if (reply.readStringPairAlloc(failing.allocator())) |pair| {
+            failing.allocator().free(pair[0]);
+            failing.allocator().free(pair[1]);
+            try std.testing.expect(fail_index >= 2);
+            return;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        const a, const b = try reply.readStringPair();
+        try std.testing.expectEqualStrings("a", a);
+        try std.testing.expectEqualStrings("b", b);
+        try std.testing.expect(reply.done());
+    }
 }
 
 test "a nil string and a nil array are different types" {
