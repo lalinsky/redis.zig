@@ -4,17 +4,19 @@
 //! cursor reads it value by value. Strings are borrowed from the connection's
 //! read buffer and stay valid until the next call on the cursor, including
 //! `peekKind`, which may have to refill the buffer. A borrowed string can be
-//! at most as long as the read buffer. Use `readStringAlloc` for values that
-//! may be longer, or that need to be kept.
+//! at most as long as the read buffer. Use `readStringAlloc` or
+//! `readStringBuf` for values that may be longer, or that need to be kept.
 //!
 //! The cursor counts the values it hasn't read yet. `finish` (called by
 //! `deinit`) skips them, so the caller can stop reading at any point and the
 //! connection stays in step with the server.
 //!
 //! Errors that leave the cursor in step with the reply (a Redis error, an
-//! unexpected type, a value too large to borrow, out of memory) consume the
-//! value that caused them. Reading can continue with the next value. Any
-//! other error breaks the connection.
+//! unexpected type, out of memory) consume the value that caused them.
+//! Reading can continue with the next value. `error.ValueTooLarge` consumes
+//! nothing, so the value can still be read with `readStringAlloc`.
+//! `error.EndOfReply` changes nothing either. Any other error breaks the
+//! connection.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -44,7 +46,8 @@ pub const Error = error{
     UnexpectedType,
     InvalidCharacter,
     Overflow,
-    /// A bulk string doesn't fit in the read buffer, so it can't be borrowed.
+    /// The next string is longer than the read buffer (`readString`) or the
+    /// caller's buffer (`readStringBuf`). It is left unread.
     ValueTooLarge,
     /// All values of the reply were read.
     EndOfReply,
@@ -132,11 +135,41 @@ pub fn readArray(self: *Reply) Error!?usize {
     };
 }
 
-/// Read a string, borrowed until the next read. Returns null for nil.
+/// Read a string, borrowed until the next call on the cursor. Returns null
+/// for nil.
+///
+/// A string longer than the read buffer can't be borrowed. It returns
+/// `error.ValueTooLarge` and stays unread, so it can be read with
+/// `readStringAlloc` instead, or skipped.
 pub fn readString(self: *Reply) Error!?[]const u8 {
+    try self.checkFits(self.reader.buffer.len);
     return switch (try self.nextHeader()) {
         .bulk_string => |len| try self.borrowBody(len),
         .simple_string => |s| s,
+        .nil_string => null,
+        .err => error.RedisError,
+        else => |header| self.unexpected(header),
+    };
+}
+
+/// Read a string into `buf` and return the part of `buf` it fills. Returns
+/// null for nil.
+///
+/// A string longer than `buf` returns `error.ValueTooLarge` and stays
+/// unread, so it can be read with `readStringAlloc` instead, or skipped.
+pub fn readStringBuf(self: *Reply, buf: []u8) Error!?[]u8 {
+    try self.checkFits(buf.len);
+    return switch (try self.nextHeader()) {
+        .bulk_string => |len| {
+            self.reader.readSliceAll(buf[0..len]) catch |err| return self.fail(err);
+            self.pending = 0;
+            self.settle() catch |err| return self.fail(err);
+            return buf[0..len];
+        },
+        .simple_string => |s| {
+            @memcpy(buf[0..s.len], s);
+            return buf[0..s.len];
+        },
         .nil_string => null,
         .err => error.RedisError,
         else => |header| self.unexpected(header),
@@ -282,11 +315,27 @@ fn parseLength(data: []const u8) Error!?usize {
 /// Return the body of the bulk string whose header was just read, without
 /// copying it. Its terminator is read later, so the body stays in place.
 fn borrowBody(self: *Reply, len: usize) Error![]const u8 {
-    // The body stays pending, so it's discarded on the next read.
-    if (len > self.reader.buffer.len) return error.ValueTooLarge;
+    std.debug.assert(len <= self.reader.buffer.len); // checked by checkFits
     const body = self.reader.take(len) catch |err| return self.fail(err);
     self.pending = 0;
     return body;
+}
+
+/// Return `error.ValueTooLarge`, without consuming anything, if the next
+/// value is a string longer than `max`. The header line is only peeked.
+fn checkFits(self: *Reply, max: usize) Error!void {
+    if (self.broken) return error.ProtocolError;
+    if (self.remaining == 0) return error.EndOfReply;
+    self.settle() catch |err| return self.fail(err);
+    const line = self.reader.peekDelimiterInclusive('\n') catch |err| return self.fail(err);
+    if (line.len < 3 or line[line.len - 2] != '\r') return;
+    const len = switch (line[0]) {
+        '+' => line.len - 3,
+        // A malformed length is reported when the header is read.
+        '$' => (parseLength(line[1 .. line.len - 2]) catch return) orelse return,
+        else => return,
+    };
+    if (len > max) return error.ValueTooLarge;
 }
 
 /// Discard the rest of the last bulk string and check its terminator.
@@ -355,8 +404,64 @@ test "borrowed values can fill the whole read buffer" {
     try std.testing.expectEqualStrings(value, (try reply.readString()).?);
     try std.testing.expectEqualStrings(value, (try reply.readString()).?);
 
-    // A value longer than the buffer can't be borrowed, but it's skipped.
+    // A value longer than the buffer can't be borrowed. It stays unread, so
+    // it can be read another way.
     try std.testing.expectError(error.ValueTooLarge, reply.readString());
+    try std.testing.expectError(error.ValueTooLarge, reply.readString());
+    try std.testing.expect(!reply.broken);
+    const owned = (try reply.readStringAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(owned);
+    try std.testing.expectEqualStrings(value ++ "!", owned);
+    try std.testing.expect(reply.done());
+    try reply.finish();
+
+    var next_reply: Reply = .init(&source.interface);
+    try std.testing.expectEqual(7, try next_reply.readInteger());
+}
+
+test "readStringBuf copies into a buffer and leaves values that don't fit" {
+    var reader: std.Io.Reader = .fixed("*4\r\n$5\r\nhello\r\n+OK\r\n$-1\r\n$6\r\nworld!\r\n");
+    var reply: Reply = .init(&reader);
+
+    var buf: [5]u8 = undefined;
+    _ = try reply.readArray();
+    try std.testing.expectEqualStrings("hello", (try reply.readStringBuf(&buf)).?);
+    try std.testing.expectEqualStrings("OK", (try reply.readStringBuf(&buf)).?);
+    try std.testing.expectEqual(null, try reply.readStringBuf(&buf));
+    try std.testing.expectError(error.ValueTooLarge, reply.readStringBuf(&buf));
+    try std.testing.expect(!reply.broken);
+    var big: [6]u8 = undefined;
+    try std.testing.expectEqualStrings("world!", (try reply.readStringBuf(&big)).?);
+    try std.testing.expect(reply.done());
+}
+
+test "readStringBuf leaves a status line that doesn't fit" {
+    var reader: std.Io.Reader = .fixed("*3\r\n+TOOLONG\r\n$0\r\n\r\n$1\r\nx\r\n");
+    var reply: Reply = .init(&reader);
+
+    var buf: [4]u8 = undefined;
+    _ = try reply.readArray();
+    try std.testing.expectError(error.ValueTooLarge, reply.readStringBuf(&buf));
+    try std.testing.expectEqualStrings("TOOLONG", try reply.readStatus());
+
+    var empty: [0]u8 = .{};
+    try std.testing.expectEqualStrings("", (try reply.readStringBuf(&empty)).?);
+    try std.testing.expectError(error.ValueTooLarge, reply.readStringBuf(&empty));
+    try std.testing.expectEqualStrings("x", (try reply.readStringBuf(&buf)).?);
+    try std.testing.expect(reply.done());
+}
+
+test "finish skips a value too large to borrow" {
+    var buffer: [8]u8 = undefined;
+    var source: std.testing.Reader = .init(&buffer, &.{
+        .{ .buffer = "*2\r\n$10\r\n0123456789\r\n$1\r\nx\r\n:7\r\n" },
+    });
+    var reply: Reply = .init(&source.interface);
+
+    _ = try reply.readArray();
+    try std.testing.expectError(error.ValueTooLarge, reply.readString());
+    try reply.skipValue();
+    try std.testing.expectEqualStrings("x", (try reply.readString()).?);
     try reply.finish();
 
     var next_reply: Reply = .init(&source.interface);

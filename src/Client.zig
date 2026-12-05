@@ -25,6 +25,11 @@ pub const Options = struct {
     connect_timeout: std.Io.Timeout = .none,
     read_timeout: std.Io.Timeout = .none,
     write_timeout: std.Io.Timeout = .none,
+    /// How many times a command is sent again after it fails with any error
+    /// other than a Redis error reply, out of memory or a cancelation. The
+    /// command may already have run when the error happens, so a retry can
+    /// apply it twice, such as an INCR or an LPUSH. Set it to 0 if that is
+    /// not acceptable.
     retry_attempts: usize = 2,
     retry_interval: std.Io.Duration = .{ .nanoseconds = 0 },
 };
@@ -70,33 +75,42 @@ pub fn pipeline(self: *Client) !Pipeline {
 /// connections are shared, so these need a dedicated `Connection`. The list
 /// can't be complete; the rule is what matters.
 const stateful_commands = [_][]const u8{
-    "MULTI",  "EXEC",      "DISCARD",    "WATCH",      "UNWATCH",
-    "SELECT", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "MONITOR",
-    "HELLO",  "AUTH",      "RESET",      "CLIENT",     "QUIT",
-    "SYNC",   "PSYNC",     "REPLCONF",
+    "MULTI",        "EXEC",      "DISCARD",    "WATCH",       "UNWATCH",
+    "SELECT",       "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",  "MONITOR",
+    "HELLO",        "AUTH",      "RESET",      "CLIENT",      "QUIT",
+    "SYNC",         "PSYNC",     "REPLCONF",   "UNSUBSCRIBE", "PUNSUBSCRIBE",
+    "SUNSUBSCRIBE",
 };
 
 /// Send a command and return a cursor over its reply.
 ///
 /// The cursor holds a connection from the pool until `Reply.deinit`, which
-/// skips whatever wasn't read and returns the connection. Values read from
-/// the cursor are borrowed from the connection's read buffer, so they can be
-/// at most `Options.read_buffer_size` bytes long.
+/// skips whatever wasn't read and returns the connection. Strings read with
+/// `Reply.readString` are borrowed from the connection's read buffer, so
+/// they can be at most `Options.read_buffer_size` bytes long. Use
+/// `Reply.readStringAlloc` or `Reply.readStringBuf` for longer ones.
 ///
 /// The command name has to be known at compile time. Commands that change
 /// the connection's state (MULTI, SELECT, SUBSCRIBE and others) would leave
 /// that state on a connection the pool hands out again, so they are a
-/// compile error here. Run them, or commands whose name is only known at
-/// runtime, on a dedicated `Connection`.
+/// compile error here. `SCRIPT DEBUG`, whose subcommand is only known at
+/// runtime, returns `error.StatefulCommand`. Run these, or commands whose
+/// name is only known at runtime, on a dedicated `Connection`.
 ///
-/// The command is retried like any other until its reply starts arriving.
-/// Errors while reading the reply are returned by the cursor.
+/// The command is retried like any other until its reply starts arriving,
+/// so it may run twice; see `Options.retry_attempts`. Errors while reading
+/// the reply are returned by the cursor.
 pub fn query(self: *Client, comptime name: []const u8, args: []const []const u8) !Reply {
     comptime for (stateful_commands) |command| {
         if (std.ascii.eqlIgnoreCase(name, command)) {
             @compileError("redis: " ++ name ++ " changes the connection's state, so it can't run on a pooled connection. Use a dedicated Connection.");
         }
     };
+    // SCRIPT LOAD and the like are fine, but SCRIPT DEBUG puts the
+    // connection into debug mode. The subcommand is only known at runtime.
+    if (comptime std.ascii.eqlIgnoreCase(name, "SCRIPT")) {
+        if (args.len > 0 and std.ascii.eqlIgnoreCase(args[0], "DEBUG")) return error.StatefulCommand;
+    }
     return self.queryPooled(name, args);
 }
 
@@ -433,6 +447,39 @@ test "Client query returns the connection when the reply is closed early" {
     try std.testing.expect(!client.pool.isEmpty());
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("2", (try client.getBuf(&buf, "client_query_b")).?);
+
+    try std.testing.expectError(error.StatefulCommand, client.query("SCRIPT", &.{ "debug", "yes" }));
+}
+
+test "Client query keeps the connection after a value too large to borrow" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{
+        .max_idle = 1,
+        .read_buffer_size = 64,
+    });
+    defer client.deinit();
+
+    const value: []const u8 = &@as([1000]u8, @splat('x'));
+    try client.set("client_query_big", value, .{});
+    try client.set("client_query_small", "small", .{});
+
+    const S = struct {
+        fn read(c: *Client) !void {
+            var reply = try c.query("MGET", &.{ "client_query_small", "client_query_big", "client_query_big" });
+            defer reply.deinit();
+            _ = try reply.readArray();
+            try std.testing.expectEqualStrings("small", (try reply.readString()).?);
+            try std.testing.expectError(error.ValueTooLarge, reply.readString());
+            const owned = (try reply.readStringAlloc(std.testing.allocator)).?;
+            defer std.testing.allocator.free(owned);
+            try std.testing.expectEqual(1000, owned.len);
+            // Left for deinit to skip.
+            _ = try reply.readString();
+        }
+    };
+    try std.testing.expectError(error.ValueTooLarge, S.read(&client));
+
+    try std.testing.expect(!client.pool.isEmpty());
+    try client.ping();
 }
 
 test "canceling a query isn't retried" {

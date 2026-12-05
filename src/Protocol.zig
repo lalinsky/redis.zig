@@ -153,7 +153,18 @@ pub fn readIntegerResponse(self: Protocol) Error!i64 {
 /// Returns owned slice, or null for nil
 pub fn readBulkStringResponseAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})!?[]u8 {
     var reply = Reply.init(self.reader);
-    return reply.readStringAlloc(allocator) catch |err| abort(&reply, err);
+    return readBulk(&reply, allocator) catch |err| abort(&reply, err);
+}
+
+/// Read a bulk string for a typed command. Unlike the cursor's
+/// `readStringAlloc`, a status reply is `error.UnexpectedType`: a command
+/// such as GET answers `+QUEUED` inside MULTI, which is not the value.
+fn readBulk(reply: *Reply, allocator: std.mem.Allocator) (Error || error{OutOfMemory})!?[]u8 {
+    if (try reply.peekKind() == .simple_string) {
+        _ = try reply.readStatus();
+        return error.UnexpectedType;
+    }
+    return reply.readStringAlloc(allocator);
 }
 
 /// Read a response that may be +OK, nil, or a bulk string
@@ -186,7 +197,7 @@ fn readStrings(reply: *Reply, allocator: std.mem.Allocator) (Error || error{OutO
         allocator.free(items);
     }
     for (items) |*item| {
-        item.* = try reply.readStringAlloc(allocator) orelse return error.ProtocolError;
+        item.* = try readBulk(reply, allocator) orelse return error.ProtocolError;
         init += 1;
     }
     return items;
@@ -207,7 +218,7 @@ fn readOptStrings(reply: *Reply, allocator: std.mem.Allocator) (Error || error{O
         allocator.free(items);
     }
     for (items) |*item| {
-        item.* = try reply.readStringAlloc(allocator);
+        item.* = try readBulk(reply, allocator);
         init += 1;
     }
     return items;
@@ -232,9 +243,9 @@ fn readFieldPairs(reply: *Reply, allocator: std.mem.Allocator) (Error || error{O
         allocator.free(pairs);
     }
     for (pairs) |*fv| {
-        const field = try reply.readStringAlloc(allocator) orelse return error.ProtocolError;
+        const field = try readBulk(reply, allocator) orelse return error.ProtocolError;
         errdefer allocator.free(field);
-        const value = try reply.readStringAlloc(allocator) orelse return error.ProtocolError;
+        const value = try readBulk(reply, allocator) orelse return error.ProtocolError;
         fv.* = .{ .field = field, .value = value };
         init += 1;
     }
@@ -311,6 +322,15 @@ fn testProtocol(reader: *std.Io.Reader) Protocol {
         var writer: std.Io.Writer = .failing;
     };
     return .{ .reader = reader, .writer = &S.writer };
+}
+
+test "typed reads reject a status reply as a value" {
+    // GET inside MULTI answers +QUEUED.
+    var reader: std.Io.Reader = .fixed("+QUEUED\r\n");
+    try std.testing.expectError(error.UnexpectedType, testProtocol(&reader).readBulkStringResponseAlloc(std.testing.allocator));
+
+    reader = .fixed("*2\r\n$1\r\na\r\n+QUEUED\r\n");
+    try std.testing.expectError(error.UnexpectedType, testProtocol(&reader).readOptBulkStringArrayAlloc(std.testing.allocator));
 }
 
 test "error inside array consumes the whole reply" {

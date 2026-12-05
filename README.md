@@ -112,25 +112,39 @@ for (0..len) |_| {
 - Strings are borrowed from the connection's read buffer and stay valid
   until the next call on the cursor, `peekKind` included. They can be at
   most `read_buffer_size` bytes long. A longer one returns
-  `error.ValueTooLarge` and is skipped, so where values may be long, read
-  them with `readStringAlloc(allocator)` from the start. It copies the value
-  and has no length limit. Status and error lines always have to fit in the
-  read buffer.
+  `error.ValueTooLarge` and stays unread, so you can read it with
+  `readStringAlloc(allocator)` instead, which copies the value and has no
+  length limit, or move past it with `skipValue()`. With a plain `try`,
+  `deinit` skips it. `readStringBuf(buf)` copies a value into your own
+  buffer, with the same rule when it doesn't fit. Status and error lines
+  always have to fit in the read buffer.
 - `readArray()` returns the number of items that follow. Read them one by
   one with `readString`, `readInteger`, `readArray` and so on, or skip one
   with `skipValue`. `peekKind()` tells what kind of value comes next, for
   replies that come in more than one form.
 - The cursor holds the connection until `deinit`, which skips whatever
   wasn't read, so you can stop reading at any point.
-- A Redis error reply returns `error.RedisError` from the read, also for an
-  element inside an array. Reading can continue with the next value.
+- A Redis error reply returns `error.RedisError` from a typed read, such as
+  `readString` or `readInteger`, also for an element inside an array.
+  Reading can continue with the next value. `readValue(allocator)` doesn't
+  return the error; it gives a `Value` with the `err` tag instead.
 
 Commands that change the state of the connection they run on, such as
 MULTI/EXEC, WATCH, SELECT, SUBSCRIBE, MONITOR, HELLO, AUTH and CLIENT, need a
 dedicated `Connection`. On `Client`, connections are shared through the pool,
-so `client.query` with one of these is a compile error. For the same
-reason, `client.query` needs a command name known at compile time.
-`Connection.query` accepts any command, including names chosen at runtime.
+so `client.query` with one of these is a compile error (or
+`error.StatefulCommand` for `SCRIPT DEBUG`, whose subcommand is only known
+at runtime). For the same reason, `client.query` needs a command name known
+at compile time. `Connection.query` accepts these commands and names chosen
+at runtime. Commands that make the server send more than one reply, or keep
+sending (the SUBSCRIBE and UNSUBSCRIBE families, MONITOR, SYNC), aren't
+supported until there's an API for them: they are a compile error on
+`Client.query`, and `Connection.query` returns `error.UnsupportedCommand`.
+
+Commands that fail with any error other than a Redis error reply, out of
+memory or a cancelation are retried on a new connection (`retry_attempts`,
+2 by default). The command may already have run, so a retry can apply it
+twice. Set `retry_attempts = 0` where that matters.
 
 ### Pipelining
 
