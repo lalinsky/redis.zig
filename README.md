@@ -9,8 +9,8 @@ Works with Zig 0.16 and 0.17.
 - Async I/O via std.Io
 - Connection pooling
 - RESP2 protocol implementation
-- Basic string commands (GET, SET, DEL, INCR, DECR, etc.)
-- TTL and expiration support
+- String, key, hash, list and set commands
+- Iterators and borrowed values that read replies without allocating
 - Retry logic with configurable attempts and intervals
 
 ## Example
@@ -111,14 +111,21 @@ like if elements can be larger than the buffer.
 - `mget(keys)` - Iterate over the values of keys, null for a missing key
 - `set(key, value, opts)` - Set the string value of a key
   - Options: `ex` (expire seconds), `nx` (only if not exists), `xx` (only if exists), `get` (return old value)
-- `del(keys)` - Delete one or more keys
 - `incr(key)` - Increment the integer value of a key by one
 - `incrBy(key, delta)` - Increment the integer value by amount
 - `decr(key)` - Decrement the integer value of a key by one
 - `decrBy(key, delta)` - Decrement the integer value by amount
-- `expire(key, seconds)` - Set a timeout on key
-- `ttl(key)` - Get the time to live for a key
-- `exists(keys)` - Determine if keys exist
+
+### Key Commands
+
+- `del(keys)`, `unlink(keys)` - Delete keys (`unlink` frees their memory in the background)
+- `exists(keys)` - Count how many of the keys exist
+- `expire(key, seconds)`, `pexpire(key, milliseconds)` - Set a timeout on a key
+- `expireAt(key, unix_seconds)` - Set the time at which a key expires
+- `persist(key)` - Remove the timeout of a key
+- `ttl(key)`, `pttl(key)` - Get the time to live of a key in seconds or milliseconds
+- `rename(key, new_key)`, `renameNx(key, new_key)` - Rename a key
+- `keyType(key)` - Get the type of the value stored at a key, as `redis.KeyType`
 
 ### Hash Commands
 
@@ -150,6 +157,15 @@ like if elements can be larger than the buffer.
 The timeout of `blpop` and `brpop` is a `?std.Io.Duration`: null waits
 forever, and a zero duration returns almost at once. A `read_timeout` has to
 be longer than it.
+
+### Set Commands
+
+- `sadd(key, members)`, `srem(key, members)` - Add or remove members of a set
+- `scard(key)` - Get the number of members of a set
+- `sismember(key, member)` - Determine if a value is a member of a set
+- `smembers(key)` - Iterate over the members of a set
+- `sinter(keys)`, `sunion(keys)`, `sdiff(keys)` - Iterate over the intersection, union or difference of sets
+- `spop(key)` - Remove and return a random member, also as `spopAlloc`/`spopBuf`
 
 ### Query Cursor
 
@@ -267,7 +283,7 @@ zig build run
 
 - [ ] Pub/Sub support
 - [ ] Transaction support (MULTI/EXEC)
-- [ ] Data structure commands (sets, sorted sets)
+- [ ] Sorted set commands
 - [ ] Lua scripting support
 - [ ] Cluster support
 

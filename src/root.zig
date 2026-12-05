@@ -16,6 +16,7 @@ pub const Borrowed = @import("borrowed.zig").Borrowed;
 pub const BorrowedString = @import("borrowed.zig").BorrowedString;
 pub const BorrowedKeyValue = @import("borrowed.zig").BorrowedKeyValue;
 pub const KeyValue = @import("protocol.zig").KeyValue;
+pub const KeyType = @import("protocol.zig").KeyType;
 pub const Iterator = @import("iterator.zig").Iterator;
 pub const StringIterator = @import("iterator.zig").StringIterator;
 pub const NullableStringIterator = @import("iterator.zig").NullableStringIterator;
@@ -27,6 +28,11 @@ pub fn connect(gpa: Allocator, io: std.Io, server: []const u8) !Client {
 }
 
 test {
+    // Compile every public declaration, including wrappers no test calls.
+    std.testing.refAllDecls(Client);
+    std.testing.refAllDecls(Connection);
+    std.testing.refAllDecls(Pipeline);
+    std.testing.refAllDecls(Reply);
     _ = Client;
     _ = Connection;
     _ = Pipeline;
