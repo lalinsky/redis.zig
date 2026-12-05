@@ -5,7 +5,10 @@ const Pipeline = @import("Pipeline.zig");
 const Pool = @import("Pool.zig");
 const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
-const BorrowedString = @import("BorrowedString.zig");
+const protocol = @import("protocol.zig");
+const borrowed = @import("borrowed.zig");
+const BorrowedString = borrowed.BorrowedString;
+const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 
 const log = std.log.scoped(.redis);
 
@@ -39,6 +42,7 @@ pub const Options = struct {
 pub const SetOpts = Connection.SetOpts;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
+pub const KeyValue = Connection.KeyValue;
 
 pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !Client {
     const host, const port = parseServer(server) orelse return error.InvalidServer;
@@ -327,6 +331,127 @@ pub fn hmget(self: *Client, key: []const u8, fields: []const []const u8) !iterat
     return .init(try self.queryPooled("HMGET", args_buf[0 .. 1 + fields.len]));
 }
 
+// --- List commands ---
+
+pub fn lpush(self: *Client, key: []const u8, elements: []const []const u8) !i64 {
+    return self.withConnection(Connection.lpush, .{ key, elements });
+}
+
+pub fn rpush(self: *Client, key: []const u8, elements: []const []const u8) !i64 {
+    return self.withConnection(Connection.rpush, .{ key, elements });
+}
+
+/// See `Connection.lpop`. The result holds a pooled connection until
+/// `deinit`.
+pub fn lpop(self: *Client, key: []const u8) !BorrowedString {
+    return .init(try self.queryPooled("LPOP", &.{key}));
+}
+
+pub fn lpopAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.lpopAlloc, .{ allocator, key });
+}
+
+pub fn lpopBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.lpopBuf, .{ buf, key });
+}
+
+/// See `Connection.rpop`. The result holds a pooled connection until
+/// `deinit`.
+pub fn rpop(self: *Client, key: []const u8) !BorrowedString {
+    return .init(try self.queryPooled("RPOP", &.{key}));
+}
+
+pub fn rpopAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.rpopAlloc, .{ allocator, key });
+}
+
+pub fn rpopBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.rpopBuf, .{ buf, key });
+}
+
+/// See `Connection.lpopCount`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn lpopCount(self: *Client, key: []const u8, count: usize) !iterator.StringIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("LPOP", &.{ key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// See `Connection.rpopCount`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn rpopCount(self: *Client, key: []const u8, count: usize) !iterator.StringIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("RPOP", &.{ key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// See `Connection.blpop`. The result holds a pooled connection until
+/// `deinit`, and so does the wait. If the connection breaks while waiting,
+/// the command is retried and its timeout starts again.
+pub fn blpop(self: *Client, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
+    return self.blockingPop("BLPOP", keys, timeout);
+}
+
+/// See `Connection.brpop`. The result holds a pooled connection until
+/// `deinit`.
+pub fn brpop(self: *Client, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
+    return self.blockingPop("BRPOP", keys, timeout);
+}
+
+fn blockingPop(self: *Client, name: []const u8, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
+    if (keys.len > Connection.max_keys) return error.TooManyKeys;
+    var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
+    var timeout_buf: [32]u8 = undefined;
+    @memcpy(args_buf[0..keys.len], keys);
+    args_buf[keys.len] = protocol.formatTimeout(&timeout_buf, timeout);
+    return .init(try self.queryPooled(name, args_buf[0 .. keys.len + 1]));
+}
+
+pub fn blpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.withConnection(Connection.blpopAlloc, .{ allocator, keys, timeout });
+}
+
+pub fn brpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.withConnection(Connection.brpopAlloc, .{ allocator, keys, timeout });
+}
+
+pub fn llen(self: *Client, key: []const u8) !i64 {
+    return self.withConnection(Connection.llen, .{key});
+}
+
+/// See `Connection.lrange`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn lrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("LRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+}
+
+/// See `Connection.lindex`. The result holds a pooled connection until
+/// `deinit`.
+pub fn lindex(self: *Client, key: []const u8, index: i64) !BorrowedString {
+    var index_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("LINDEX", &.{ key, protocol.formatInt(&index_buf, index) }));
+}
+
+pub fn lindexAlloc(self: *Client, allocator: Allocator, key: []const u8, index: i64) !?[]u8 {
+    return self.withConnection(Connection.lindexAlloc, .{ allocator, key, index });
+}
+
+pub fn lindexBuf(self: *Client, buf: []u8, key: []const u8, index: i64) !?[]u8 {
+    return self.withConnection(Connection.lindexBuf, .{ buf, key, index });
+}
+
+pub fn lset(self: *Client, key: []const u8, index: i64, element: []const u8) !void {
+    return self.withConnection(Connection.lset, .{ key, index, element });
+}
+
+pub fn lrem(self: *Client, key: []const u8, count: i64, element: []const u8) !i64 {
+    return self.withConnection(Connection.lrem, .{ key, count, element });
+}
+
+pub fn ltrim(self: *Client, key: []const u8, start: i64, stop: i64) !void {
+    return self.withConnection(Connection.ltrim, .{ key, start, stop });
+}
+
 // --- Server commands ---
 
 pub fn ping(self: *Client) !void {
@@ -608,6 +733,27 @@ test "Client iterators hold the connection until deinit" {
     var values = try client.mget(&.{ "client_iter_missing", "client_iter_missing" });
     defer values.deinit();
     while (try values.next()) |value| try std.testing.expectEqual(null, value);
+}
+
+test "Client blpop waits for a push" {
+    const io = std.testing.io;
+    var client = try Client.init(std.testing.allocator, io, "127.0.0.1:26379", .{});
+    defer client.deinit();
+    _ = try client.del(&.{"client_blpop"});
+
+    const S = struct {
+        fn push(c: *Client, _io: std.Io) !void {
+            try _io.sleep(.fromMilliseconds(100), .awake);
+            _ = try c.rpush("client_blpop", &.{"job"});
+        }
+    };
+    var future = try io.concurrent(S.push, .{ &client, io });
+    defer future.cancel(io) catch {};
+
+    var popped = try client.blpop(&.{"client_blpop"}, .fromSeconds(5));
+    defer popped.deinit();
+    try std.testing.expectEqualStrings("job", popped.value.?.value);
+    try future.await(io);
 }
 
 test "canceling a query isn't retried" {

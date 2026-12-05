@@ -12,7 +12,10 @@ pub const SetOpts = Connection.SetOpts;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
 pub const Value = @import("protocol.zig").Value;
-pub const BorrowedString = @import("BorrowedString.zig");
+pub const Borrowed = @import("borrowed.zig").Borrowed;
+pub const BorrowedString = @import("borrowed.zig").BorrowedString;
+pub const BorrowedKeyValue = @import("borrowed.zig").BorrowedKeyValue;
+pub const KeyValue = @import("protocol.zig").KeyValue;
 pub const Iterator = @import("iterator.zig").Iterator;
 pub const StringIterator = @import("iterator.zig").StringIterator;
 pub const NullableStringIterator = @import("iterator.zig").NullableStringIterator;
@@ -31,6 +34,6 @@ test {
     _ = Reply;
     _ = @import("protocol.zig");
     _ = @import("iterator.zig");
-    _ = BorrowedString;
+    _ = @import("borrowed.zig");
     _ = @import("testing.zig");
 }

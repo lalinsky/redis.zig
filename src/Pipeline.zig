@@ -205,6 +205,58 @@ pub fn hincrby(self: *Pipeline, key: []const u8, field: []const u8, delta: i64) 
     try self.queue(&.{ "HINCRBY", key, field, delta_str }, .integer);
 }
 
+// --- List commands ---
+
+pub fn lpush(self: *Pipeline, key: []const u8, elements: []const []const u8) !void {
+    try self.push("LPUSH", key, elements);
+}
+
+pub fn rpush(self: *Pipeline, key: []const u8, elements: []const []const u8) !void {
+    try self.push("RPUSH", key, elements);
+}
+
+fn push(self: *Pipeline, name: []const u8, key: []const u8, elements: []const []const u8) !void {
+    if (elements.len > Connection.max_keys) return error.TooManyKeys;
+    var args_buf: [Connection.max_keys + 2][]const u8 = undefined;
+    args_buf[0] = name;
+    args_buf[1] = key;
+    @memcpy(args_buf[2 .. 2 + elements.len], elements);
+    try self.queue(args_buf[0 .. 2 + elements.len], .integer);
+}
+
+pub fn lpop(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "LPOP", key }, .bulk_string);
+}
+
+pub fn rpop(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "RPOP", key }, .bulk_string);
+}
+
+pub fn llen(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "LLEN", key }, .integer);
+}
+
+pub fn lindex(self: *Pipeline, key: []const u8, index: i64) !void {
+    var index_buf: [20]u8 = undefined;
+    try self.queue(&.{ "LINDEX", key, protocol.formatInt(&index_buf, index) }, .bulk_string);
+}
+
+pub fn lset(self: *Pipeline, key: []const u8, index: i64, element: []const u8) !void {
+    var index_buf: [20]u8 = undefined;
+    try self.queue(&.{ "LSET", key, protocol.formatInt(&index_buf, index), element }, .simple_string);
+}
+
+pub fn lrem(self: *Pipeline, key: []const u8, count: i64, element: []const u8) !void {
+    var count_buf: [20]u8 = undefined;
+    try self.queue(&.{ "LREM", key, protocol.formatInt(&count_buf, count), element }, .integer);
+}
+
+pub fn ltrim(self: *Pipeline, key: []const u8, start: i64, stop: i64) !void {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    try self.queue(&.{ "LTRIM", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }, .simple_string);
+}
+
 // --- Server commands ---
 
 pub fn ping(self: *Pipeline) !void {
@@ -359,6 +411,40 @@ test "pipeline mixed commands" {
     try std.testing.expectEqualStrings("101", results[2].bulk_string.?);
     try std.testing.expectEqual(1, results[3].integer);
     try std.testing.expect(results[4].bulk_string == null);
+}
+
+test "pipeline list commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{"pipe_list"});
+
+    var pipe = Pipeline.init(&conn, null);
+    try pipe.rpush("pipe_list", &.{ "a", "b", "c" });
+    try pipe.lpush("pipe_list", &.{"z"});
+    try pipe.llen("pipe_list");
+    try pipe.lindex("pipe_list", 0);
+    try pipe.lset("pipe_list", 0, "y");
+    try pipe.lrem("pipe_list", 1, "a");
+    try pipe.ltrim("pipe_list", 0, 1);
+    try pipe.lpop("pipe_list");
+    try pipe.rpop("pipe_list");
+    try pipe.rpop("pipe_list");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const results = try pipe.exec(arena.allocator());
+
+    try std.testing.expectEqual(3, results[0].integer);
+    try std.testing.expectEqual(4, results[1].integer);
+    try std.testing.expectEqual(4, results[2].integer);
+    try std.testing.expectEqualStrings("z", results[3].bulk_string.?);
+    try std.testing.expectEqual(.ok, std.meta.activeTag(results[4]));
+    try std.testing.expectEqual(1, results[5].integer);
+    try std.testing.expectEqual(.ok, std.meta.activeTag(results[6]));
+    try std.testing.expectEqualStrings("y", results[7].bulk_string.?);
+    try std.testing.expectEqualStrings("b", results[8].bulk_string.?);
+    try std.testing.expectEqual(null, results[9].bulk_string);
 }
 
 test "pipeline error handling" {

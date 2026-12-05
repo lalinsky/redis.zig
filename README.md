@@ -57,8 +57,8 @@ pub fn main(init: std.process.Init) !void {
 
 ### Memory
 
-Commands that return a single string, `get` and `hget`, come in three
-forms:
+Commands that return a single string, such as `get`, `hget`, `lpop` or
+`lindex`, come in three forms:
 
 - `get(key)` returns a `redis.BorrowedString`. Its `value` is borrowed from
   the connection's read buffer, and it holds the connection until `deinit`.
@@ -101,6 +101,9 @@ slices of the connection's read buffer, so they can be at most
 `read_buffer_size` bytes (4096 by default), including protocol overhead.
 Size it for the largest value you want to borrow, and use the `Alloc` or
 `Buf` variants for anything larger. Each connection has its own buffer.
+Pops remove the element before it's read, so one that can't be read (too
+large, out of memory, a broken connection) is lost. Use `lpopAlloc` and the
+like if elements can be larger than the buffer.
 
 ### String Commands
 
@@ -130,6 +133,23 @@ Size it for the largest value you want to borrow, and use the `Alloc` or
 - `hkeys(key)` - Iterate over the field names of a hash
 - `hvals(key)` - Iterate over the values of a hash
 - `hmget(key, fields)` - Iterate over the values of hash fields, null for a missing field
+
+### List Commands
+
+- `lpush(key, elements)`, `rpush(key, elements)` - Add elements to the start or end of a list
+- `lpop(key)`, `rpop(key)` - Remove and return the first or last element, also as `lpopAlloc`/`lpopBuf` and so on
+- `lpopCount(key, count)`, `rpopCount(key, count)` - Remove and iterate over up to `count` elements
+- `blpop(keys, timeout)`, `brpop(keys, timeout)` - Like `lpop`/`rpop` on the first non-empty list, waiting up to `timeout`; returns the key and the element, also as `blpopAlloc`/`brpopAlloc`
+- `llen(key)` - Get the length of a list
+- `lrange(key, start, stop)` - Iterate over a range of elements
+- `lindex(key, index)` - Get an element by its index, also as `lindexAlloc`/`lindexBuf`
+- `lset(key, index, element)` - Set an element by its index
+- `lrem(key, count, element)` - Remove elements equal to `element`
+- `ltrim(key, start, stop)` - Keep only a range of elements
+
+The timeout of `blpop` and `brpop` is a `?std.Io.Duration`: null waits
+forever, and a zero duration returns almost at once. A `read_timeout` has to
+be longer than it.
 
 ### Query Cursor
 
@@ -247,7 +267,7 @@ zig build run
 
 - [ ] Pub/Sub support
 - [ ] Transaction support (MULTI/EXEC)
-- [ ] Data structure commands (lists, sets, hashes)
+- [ ] Data structure commands (sets, sorted sets)
 - [ ] Lua scripting support
 - [ ] Cluster support
 
