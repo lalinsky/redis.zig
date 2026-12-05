@@ -25,7 +25,6 @@ pub const Error = error{
     UnexpectedType,
     InvalidCharacter,
     Overflow,
-    ValueTooLarge,
 } || std.Io.Reader.Error || std.Io.Reader.DelimiterError || std.Io.Writer.Error;
 
 /// Returns true if the error leaves the connection usable: the whole reply
@@ -243,27 +242,6 @@ pub fn readIntegerResponse(self: Protocol) Error!i64 {
     return error.UnexpectedType;
 }
 
-/// Read a bulk string response into the provided buffer
-/// Returns slice into the buffer, or null for nil
-pub fn readBulkStringResponse(self: Protocol, buf: []u8) Error!?[]u8 {
-    const resp = try self.readResponseLine();
-    if (resp.type_byte == '$') {
-        const len = try std.fmt.parseInt(i64, resp.data, 10);
-        if (len == -1) return null;
-        if (len < 0) return error.ProtocolError;
-
-        const size: usize = @intCast(len);
-        if (size > buf.len) return error.ValueTooLarge;
-
-        try self.reader.readSliceAll(buf[0..size]);
-        try self.consumeCRLF();
-
-        return buf[0..size];
-    }
-    if (resp.type_byte == '-') return error.RedisError;
-    return error.UnexpectedType;
-}
-
 /// Read a bulk string response, allocating memory from the given allocator
 /// Returns owned slice, or null for nil
 pub fn readBulkStringResponseAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})!?[]u8 {
@@ -316,13 +294,6 @@ pub fn execSimpleString(self: Protocol, args: []const []const u8) Error!void {
 pub fn execInteger(self: Protocol, args: []const []const u8) Error!i64 {
     try self.writeCommand(args);
     return self.readIntegerResponse();
-}
-
-/// Execute a command and expect a bulk string response
-/// Returns slice into the provided buffer, or null for nil
-pub fn execBulkString(self: Protocol, args: []const []const u8, buf: []u8) Error!?[]u8 {
-    try self.writeCommand(args);
-    return self.readBulkStringResponse(buf);
 }
 
 /// Execute a command that may return +OK, nil, or a bulk string (like SET with NX/XX/GET)

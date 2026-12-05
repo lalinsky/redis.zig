@@ -203,11 +203,13 @@ pub fn dbSize(self: *Pipeline) !void {
 
 /// Send all queued commands and read their replies.
 ///
+/// The results are allocated from `allocator` and owned by the caller. With
+/// an arena, free the arena. Otherwise use `freeResults`.
+///
 /// If the allocator runs out of memory, the remaining replies are skipped and
 /// `error.OutOfMemory` is returned. The commands were still executed, and the
 /// connection and the pipeline can be used again.
-pub fn exec(self: *Pipeline, arena: *std.heap.ArenaAllocator) ![]Result {
-    const alloc = arena.allocator();
+pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
     const count = self.pending_len;
 
     // Flush all buffered commands
@@ -220,27 +222,46 @@ pub fn exec(self: *Pipeline, arena: *std.heap.ArenaAllocator) ![]Result {
 
     // Some commands may already have been sent while queueing, so the replies
     // are read (or skipped) even if there is nowhere to store them.
-    const results = alloc.alloc(Result, count) catch |err| {
+    const results = allocator.alloc(Result, count) catch |err| {
         try self.skipReplies(count);
         self.pending_len = 0;
         return err;
     };
+    var done: usize = 0;
+    errdefer {
+        freeValues(allocator, results[0..done]);
+        allocator.free(results);
+    }
 
     // Read all responses
-    for (self.pending_buf[0..count], results, 0..) |resp_type, *result, i| {
-        result.* = self.readResponse(resp_type, alloc) catch |err| switch (err) {
+    for (self.pending_buf[0..count], results) |resp_type, *result| {
+        result.* = self.readResponse(resp_type, allocator) catch |err| switch (err) {
             // The reply that failed was skipped by the reader.
             error.OutOfMemory => {
-                try self.skipReplies(count - i - 1);
+                try self.skipReplies(count - done - 1);
                 self.pending_len = 0;
                 return err;
             },
             else => return self.mapReadError(err),
         };
+        done += 1;
     }
 
     self.pending_len = 0;
     return results;
+}
+
+/// Free the results returned by `exec`.
+pub fn freeResults(allocator: Allocator, results: []Result) void {
+    freeValues(allocator, results);
+    allocator.free(results);
+}
+
+fn freeValues(allocator: Allocator, results: []const Result) void {
+    for (results) |result| switch (result) {
+        .bulk_string => |value| if (value) |v| allocator.free(v),
+        .ok, .integer, .redis_error => {},
+    };
 }
 
 // --- Tests ---
@@ -262,7 +283,7 @@ test "pipeline set + get" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(4, results.len);
 
     // SET results
@@ -291,7 +312,7 @@ test "pipeline multiple incr" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(3, results.len);
 
     try std.testing.expectEqual(1, results[0].integer);
@@ -315,7 +336,7 @@ test "pipeline mixed commands" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(5, results.len);
 
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
@@ -340,7 +361,7 @@ test "pipeline error handling" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(3, results.len);
 
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
@@ -362,12 +383,12 @@ test "pipeline rejects a command over the limit without sending it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const results = try pipe.exec(&arena);
+    const results = try pipe.exec(arena.allocator());
     try std.testing.expectEqual(max_commands, results.len);
 
     // No reply from the rejected command is left on the connection.
     var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("value", (try conn.get("pipe_limit", &buf)).?);
+    try std.testing.expectEqualStrings("value", (try conn.getBuf(&buf, "pipe_limit")).?);
 }
 
 test "pipeline out of memory skips the remaining replies" {
@@ -375,27 +396,23 @@ test "pipeline out of memory skips the remaining replies" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    const value: []const u8 = &@as([200]u8, @splat('x'));
-    try conn.set("pipe_oom", value, .{});
+    try conn.set("pipe_oom", "value", .{});
 
-    // Grow the memory available to exec until it succeeds. Every failure
-    // before that must leave the connection and the pipeline usable.
-    var mem: [4096]u8 = undefined;
-    var size: usize = 0;
-    while (true) : (size += 16) {
-        try std.testing.expect(size <= mem.len);
-        var fba: std.heap.FixedBufferAllocator = .init(mem[0..size]);
-        var arena: std.heap.ArenaAllocator = .init(fba.allocator());
-        defer arena.deinit();
+    // Fail each allocation in turn. Every failure must free what was already
+    // read and leave the connection and the pipeline usable.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
 
         var pipe = Pipeline.init(&conn, null);
         try pipe.get("pipe_oom");
         try pipe.incr("pipe_oom_counter");
         try pipe.get("pipe_oom");
 
-        if (pipe.exec(&arena)) |results| {
-            try std.testing.expectEqualStrings(value, results[0].bulk_string.?);
-            try std.testing.expectEqualStrings(value, results[2].bulk_string.?);
+        if (pipe.exec(failing.allocator())) |results| {
+            defer freeResults(failing.allocator(), results);
+            try std.testing.expectEqualStrings("value", results[0].bulk_string.?);
+            try std.testing.expectEqualStrings("value", results[2].bulk_string.?);
             break;
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
@@ -404,7 +421,6 @@ test "pipeline out of memory skips the remaining replies" {
             try conn.ping();
         }
     }
-    // At least one attempt failed. With these sizes, both allocating the
-    // results and reading a value run out of memory at some point.
-    try std.testing.expect(size > 0);
+    // The results slice and both values were allocated.
+    try std.testing.expectEqual(3, fail_index);
 }

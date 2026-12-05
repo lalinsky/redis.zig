@@ -9,26 +9,6 @@ pub const max_keys = 64;
 
 pub const FieldValue = Protocol.FieldValue;
 
-pub fn Result(comptime T: type) type {
-    return struct {
-        arena: *std.heap.ArenaAllocator,
-        value: T,
-
-        pub fn init(allocator: Allocator) !@This() {
-            const arena = try allocator.create(std.heap.ArenaAllocator);
-            errdefer allocator.destroy(arena);
-            arena.* = std.heap.ArenaAllocator.init(allocator);
-            return .{ .arena = arena, .value = undefined };
-        }
-
-        pub fn deinit(self: @This()) void {
-            const allocator = self.arena.child_allocator;
-            self.arena.deinit();
-            allocator.destroy(self.arena);
-        }
-    };
-}
-
 node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
 io: std.Io,
@@ -124,8 +104,17 @@ fn Payload(comptime F: type) type {
 // --- String commands ---
 
 /// GET key - Get the value of a key
-pub fn get(self: *Connection, key: []const u8, buf: []u8) !?[]u8 {
-    return self.call(Protocol.execBulkString, .{ &.{ "GET", key }, buf });
+pub fn get(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.call(Protocol.execBulkStringAlloc, .{ allocator, &.{ "GET", key } });
+}
+
+/// GET key - Get the value of a key into `buf`
+///
+/// Returns `error.OutOfMemory` if the value doesn't fit. The value is
+/// skipped, so the connection stays usable.
+pub fn getBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
+    var fba: std.heap.FixedBufferAllocator = .init(buf);
+    return self.get(fba.allocator(), key);
 }
 
 /// SET key value [EX seconds] - Set the string value of a key
@@ -234,9 +223,9 @@ pub fn exists(self: *Connection, keys: []const []const u8) !i64 {
 
 // --- Hash commands ---
 
-/// HGET key field - Get the value of a hash field into caller-provided buffer
-pub fn hget(self: *Connection, key: []const u8, field: []const u8, buf: []u8) !?[]u8 {
-    return self.call(Protocol.execBulkString, .{ &.{ "HGET", key, field }, buf });
+/// HGET key field - Get the value of a hash field
+pub fn hget(self: *Connection, allocator: Allocator, key: []const u8, field: []const u8) !?[]u8 {
+    return self.call(Protocol.execBulkStringAlloc, .{ allocator, &.{ "HGET", key, field } });
 }
 
 /// HSET key field value - Set a hash field, returns number of new fields added
@@ -286,40 +275,28 @@ pub fn hincrby(self: *Connection, key: []const u8, field: []const u8, delta: i64
 }
 
 /// HGETALL key - Get all fields and values in a hash
-pub fn hgetall(self: *Connection, allocator: Allocator, key: []const u8) !Result([]FieldValue) {
-    var result = try Result([]FieldValue).init(allocator);
-    errdefer result.deinit();
-    result.value = try self.call(Protocol.execFieldPairsAlloc, .{ result.arena.allocator(), &.{ "HGETALL", key } });
-    return result;
+pub fn hgetall(self: *Connection, allocator: Allocator, key: []const u8) ![]FieldValue {
+    return self.call(Protocol.execFieldPairsAlloc, .{ allocator, &.{ "HGETALL", key } });
 }
 
 /// HKEYS key - Get all field names in a hash
-pub fn hkeys(self: *Connection, allocator: Allocator, key: []const u8) !Result([][]u8) {
-    var result = try Result([][]u8).init(allocator);
-    errdefer result.deinit();
-    result.value = try self.call(Protocol.execBulkStringArrayAlloc, .{ result.arena.allocator(), &.{ "HKEYS", key } });
-    return result;
+pub fn hkeys(self: *Connection, allocator: Allocator, key: []const u8) ![][]u8 {
+    return self.call(Protocol.execBulkStringArrayAlloc, .{ allocator, &.{ "HKEYS", key } });
 }
 
 /// HVALS key - Get all values in a hash
-pub fn hvals(self: *Connection, allocator: Allocator, key: []const u8) !Result([][]u8) {
-    var result = try Result([][]u8).init(allocator);
-    errdefer result.deinit();
-    result.value = try self.call(Protocol.execBulkStringArrayAlloc, .{ result.arena.allocator(), &.{ "HVALS", key } });
-    return result;
+pub fn hvals(self: *Connection, allocator: Allocator, key: []const u8) ![][]u8 {
+    return self.call(Protocol.execBulkStringArrayAlloc, .{ allocator, &.{ "HVALS", key } });
 }
 
 /// HMGET key field [field ...] - Get the values of multiple hash fields
-pub fn hmget(self: *Connection, allocator: Allocator, key: []const u8, fields: []const []const u8) !Result([]?[]u8) {
+pub fn hmget(self: *Connection, allocator: Allocator, key: []const u8, fields: []const []const u8) ![]?[]u8 {
     if (fields.len > max_keys) return error.TooManyKeys;
     var args_buf: [max_keys + 2][]const u8 = undefined;
     args_buf[0] = "HMGET";
     args_buf[1] = key;
     @memcpy(args_buf[2 .. 2 + fields.len], fields);
-    var result = try Result([]?[]u8).init(allocator);
-    errdefer result.deinit();
-    result.value = try self.call(Protocol.execOptBulkStringArrayAlloc, .{ result.arena.allocator(), args_buf[0 .. 2 + fields.len] });
-    return result;
+    return self.call(Protocol.execOptBulkStringArrayAlloc, .{ allocator, args_buf[0 .. 2 + fields.len] });
 }
 
 // --- Server commands ---
@@ -350,11 +327,27 @@ test "simple get/set" {
 
     try conn.set("test_key", "test_value", .{});
 
-    var buf: [1024]u8 = undefined;
-    const value = try conn.get("test_key", &buf);
+    const value = try conn.get(std.testing.allocator, "test_key");
+    defer if (value) |v| std.testing.allocator.free(v);
 
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("test_value", value.?);
+}
+
+test "getBuf" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    try conn.set("getbuf_key", "0123456789", .{});
+
+    var buf: [10]u8 = undefined;
+    try std.testing.expectEqualStrings("0123456789", (try conn.getBuf(&buf, "getbuf_key")).?);
+
+    // A value that doesn't fit is skipped and the connection stays usable.
+    var small: [9]u8 = undefined;
+    try std.testing.expectError(error.OutOfMemory, conn.getBuf(&small, "getbuf_key"));
+    try conn.ping();
 }
 
 test "get non-existent key returns null" {
@@ -363,7 +356,7 @@ test "get non-existent key returns null" {
     defer conn.close();
 
     var buf: [1024]u8 = undefined;
-    const value = try conn.get("non_existent_key_12345", &buf);
+    const value = try conn.getBuf(&buf, "non_existent_key_12345");
 
     try std.testing.expect(value == null);
 }
@@ -376,7 +369,7 @@ test "set with expiration" {
     try conn.set("ttl_key", "ttl_value", .{ .ex = 60 });
 
     var buf: [1024]u8 = undefined;
-    const value = try conn.get("ttl_key", &buf);
+    const value = try conn.getBuf(&buf, "ttl_key");
 
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("ttl_value", value.?);
@@ -395,7 +388,7 @@ test "del" {
     try std.testing.expectEqual(1, deleted);
 
     var buf: [1024]u8 = undefined;
-    const value = try conn.get("delete_key", &buf);
+    const value = try conn.getBuf(&buf, "delete_key");
     try std.testing.expect(value == null);
 }
 
@@ -463,11 +456,13 @@ test "hset/hget" {
     const added = try conn.hset("hash_hget", "field1", "value1");
     try std.testing.expectEqual(1, added);
 
-    var buf: [1024]u8 = undefined;
-    const val = try conn.hget("hash_hget", "field1", &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    const val = try conn.hget(arena.allocator(), "hash_hget", "field1");
     try std.testing.expectEqualStrings("value1", val.?);
 
-    const missing = try conn.hget("hash_hget", "nofield", &buf);
+    const missing = try conn.hget(arena.allocator(), "hash_hget", "nofield");
     try std.testing.expect(missing == null);
 }
 
@@ -484,9 +479,10 @@ test "hmset" {
     });
     try std.testing.expectEqual(2, added);
 
-    var buf: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("v1", (try conn.hget("hash_hmset", "f1", &buf)).?);
-    try std.testing.expectEqualStrings("v2", (try conn.hget("hash_hmset", "f2", &buf)).?);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("v1", (try conn.hget(arena.allocator(), "hash_hmset", "f1")).?);
+    try std.testing.expectEqualStrings("v2", (try conn.hget(arena.allocator(), "hash_hmset", "f2")).?);
 }
 
 test "hdel" {
@@ -503,8 +499,9 @@ test "hdel" {
     const deleted = try conn.hdel("hash_hdel", &.{ "f1", "f2", "missing" });
     try std.testing.expectEqual(2, deleted);
 
-    var buf: [1024]u8 = undefined;
-    try std.testing.expect((try conn.hget("hash_hdel", "f1", &buf)) == null);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect((try conn.hget(arena.allocator(), "hash_hdel", "f1")) == null);
 }
 
 test "hexists" {
@@ -557,14 +554,16 @@ test "hgetall" {
         .{ .field = "b", .value = "2" },
     });
 
-    const result = try conn.hgetall(std.testing.allocator, "hash_hgetall");
-    defer result.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
 
-    try std.testing.expectEqual(2, result.value.len);
+    const result = try conn.hgetall(arena.allocator(), "hash_hgetall");
+
+    try std.testing.expectEqual(2, result.len);
     // Check that both field-value pairs are present (order-independent)
     var found_a = false;
     var found_b = false;
-    for (result.value) |fv| {
+    for (result) |fv| {
         if (std.mem.eql(u8, fv.field, "a")) {
             try std.testing.expectEqualStrings("1", fv.value);
             found_a = true;
@@ -585,9 +584,9 @@ test "hgetall empty hash" {
     _ = try conn.del(&.{"hash_hgetall_empty"});
 
     const result = try conn.hgetall(std.testing.allocator, "hash_hgetall_empty");
-    defer result.deinit();
+    defer std.testing.allocator.free(result);
 
-    try std.testing.expectEqual(0, result.value.len);
+    try std.testing.expectEqual(0, result.len);
 }
 
 test "hkeys/hvals" {
@@ -601,26 +600,27 @@ test "hkeys/hvals" {
         .{ .field = "f2", .value = "v2" },
     });
 
-    const keys = try conn.hkeys(std.testing.allocator, "hash_hkeys");
-    defer keys.deinit();
-    try std.testing.expectEqual(2, keys.value.len);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    const keys = try conn.hkeys(arena.allocator(), "hash_hkeys");
+    try std.testing.expectEqual(2, keys.len);
     // Check that both keys are present (order-independent)
     var found_f1 = false;
     var found_f2 = false;
-    for (keys.value) |k| {
+    for (keys) |k| {
         if (std.mem.eql(u8, k, "f1")) found_f1 = true;
         if (std.mem.eql(u8, k, "f2")) found_f2 = true;
     }
     try std.testing.expect(found_f1);
     try std.testing.expect(found_f2);
 
-    const vals = try conn.hvals(std.testing.allocator, "hash_hkeys");
-    defer vals.deinit();
-    try std.testing.expectEqual(2, vals.value.len);
+    const vals = try conn.hvals(arena.allocator(), "hash_hkeys");
+    try std.testing.expectEqual(2, vals.len);
     // Check that both values are present (order-independent)
     var found_v1 = false;
     var found_v2 = false;
-    for (vals.value) |v| {
+    for (vals) |v| {
         if (std.mem.eql(u8, v, "v1")) found_v1 = true;
         if (std.mem.eql(u8, v, "v2")) found_v2 = true;
     }
@@ -639,13 +639,17 @@ test "hmget" {
         .{ .field = "f2", .value = "v2" },
     });
 
+    // Without an arena, the caller frees each value and then the slice.
     const result = try conn.hmget(std.testing.allocator, "hash_hmget", &.{ "f1", "missing", "f2" });
-    defer result.deinit();
+    defer {
+        for (result) |v| if (v) |s| std.testing.allocator.free(s);
+        std.testing.allocator.free(result);
+    }
 
-    try std.testing.expectEqual(3, result.value.len);
-    try std.testing.expectEqualStrings("v1", result.value[0].?);
-    try std.testing.expect(result.value[1] == null);
-    try std.testing.expectEqualStrings("v2", result.value[2].?);
+    try std.testing.expectEqual(3, result.len);
+    try std.testing.expectEqualStrings("v1", result[0].?);
+    try std.testing.expect(result[1] == null);
+    try std.testing.expectEqualStrings("v2", result[2].?);
 }
 
 test "set NX (only if not exists)" {
@@ -660,7 +664,7 @@ test "set NX (only if not exists)" {
     try conn.set("nx_test_key", "first", .{ .nx = true });
 
     var buf: [1024]u8 = undefined;
-    const value = try conn.get("nx_test_key", &buf);
+    const value = try conn.getBuf(&buf, "nx_test_key");
     try std.testing.expectEqualStrings("first", value.?);
 
     // Second set with NX should fail silently (Redis returns nil, but we don't check)
@@ -668,6 +672,6 @@ test "set NX (only if not exists)" {
     try conn.set("nx_test_key", "second", .{ .nx = true });
 
     // Value should still be "first"
-    const value2 = try conn.get("nx_test_key", &buf);
+    const value2 = try conn.getBuf(&buf, "nx_test_key");
     try std.testing.expectEqualStrings("first", value2.?);
 }

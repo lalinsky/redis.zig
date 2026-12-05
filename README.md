@@ -29,9 +29,12 @@ pub fn main(init: std.process.Init) !void {
     // Set a value
     try client.set("hello", "world", .{});
 
+    // Results are allocated from the allocator you pass in
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+
     // Get a value
-    var buf: [1024]u8 = undefined;
-    if (try client.get("hello", &buf)) |value| {
+    if (try client.get(arena.allocator(), "hello")) |value| {
         std.debug.print("Value: {s}\n", .{value});
     }
 
@@ -47,9 +50,23 @@ pub fn main(init: std.process.Init) !void {
 
 ## API
 
+### Memory
+
+Commands that return strings or arrays take an `Allocator` as their first
+argument. The result is allocated from it and owned by the caller. Each
+allocation has its final size, so an arena works well: you free everything
+at once. With other allocators, free each string and then the slice.
+
+If the allocator runs out of memory, the command returns `error.OutOfMemory`
+and the rest of the reply is skipped, so the connection stays usable.
+
+`getBuf(buf, key)` reads a value into a buffer you provide. It returns
+`error.OutOfMemory` if the value doesn't fit.
+
 ### String Commands
 
-- `get(key, buf)` - Get the value of a key
+- `get(allocator, key)` - Get the value of a key
+- `getBuf(buf, key)` - Get the value of a key into a buffer
 - `set(key, value, opts)` - Set the string value of a key
   - Options: `ex` (expire seconds), `nx` (only if not exists), `xx` (only if exists), `get` (return old value)
 - `del(keys)` - Delete one or more keys
@@ -60,6 +77,26 @@ pub fn main(init: std.process.Init) !void {
 - `expire(key, seconds)` - Set a timeout on key
 - `ttl(key)` - Get the time to live for a key
 - `exists(keys)` - Determine if keys exist
+
+### Hash Commands
+
+- `hget(allocator, key, field)` - Get the value of a hash field
+- `hset(key, field, value)` - Set the value of a hash field
+- `hmset(key, fields)` - Set multiple hash fields
+- `hdel(key, fields)` - Delete one or more hash fields
+- `hexists(key, field)` - Determine if a hash field exists
+- `hlen(key)` - Get the number of fields in a hash
+- `hincrby(key, field, delta)` - Increment the integer value of a hash field
+- `hgetall(allocator, key)` - Get all fields and values in a hash
+- `hkeys(allocator, key)` - Get all field names in a hash
+- `hvals(allocator, key)` - Get all values in a hash
+- `hmget(allocator, key, fields)` - Get the values of multiple hash fields
+
+### Pipelining
+
+Queue commands on a `Pipeline` and send them together with
+`exec(allocator)`. It returns one `Pipeline.Result` per command. With an
+arena, free the arena; otherwise use `Pipeline.freeResults`.
 
 ### Server Commands
 
