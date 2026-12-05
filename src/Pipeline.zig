@@ -1,8 +1,16 @@
+//! Commands queued on one connection and sent together.
+//!
+//! Queued commands sit in the connection's write buffer, and part of them
+//! may already be sent when the buffer fills up. Until `exec` reads their
+//! replies, the connection can't be used for anything else. A pipeline
+//! dropped with commands still queued leaves the connection broken.
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Protocol = @import("Protocol.zig");
+const protocol = @import("protocol.zig");
 const Connection = @import("Connection.zig");
 const Pool = @import("Pool.zig");
+const Reply = @import("Reply.zig");
 
 const Pipeline = @This();
 
@@ -10,9 +18,11 @@ const max_commands = 64;
 
 conn: *Connection,
 pool: ?*Pool,
+/// The kind of reply of each queued command.
 pending_buf: [max_commands]ResponseType = undefined,
+/// Commands queued by this pipeline and not executed yet. The connection
+/// counts them too, in `conn.pipelined`, so it can't run other commands.
 pending_len: usize = 0,
-healthy: bool = true,
 
 pub const ResponseType = enum { simple_string, integer, bulk_string, ok_or_nil };
 
@@ -27,41 +37,55 @@ pub fn init(conn: *Connection, pool: ?*Pool) Pipeline {
     return .{ .conn = conn, .pool = pool };
 }
 
-pub fn deinit(self: *Pipeline) void {
-    if (self.pool) |pool| {
-        pool.release(self.conn, self.healthy);
-    }
+/// Check that no other pipeline queued commands on the connection, since
+/// their replies would be read in the wrong place.
+fn checkOwner(self: *Pipeline) void {
+    std.debug.assert(!self.conn.reply_open); // a Reply is open on the connection
+    std.debug.assert(self.conn.pipelined == self.pending_len); // another Pipeline has commands queued on the connection
 }
 
-fn protocol(self: *Pipeline) Protocol {
-    return self.conn.protocol();
+/// Give the connection back. Commands queued but not executed may already
+/// be partly sent, so they leave the connection broken.
+pub fn deinit(self: *Pipeline) void {
+    if (self.pending_len > 0) {
+        self.pending_len = 0;
+        self.conn.pipelined = 0;
+        self.conn.broken = true;
+    }
+    if (self.pool) |pool| {
+        pool.release(self.conn, !self.conn.broken);
+    }
 }
 
 /// Write a command to the connection's buffer and record the type of its reply.
 /// The limit is checked first, so a rejected command never reaches the connection.
 fn queue(self: *Pipeline, args: []const []const u8, resp_type: ResponseType) !void {
-    std.debug.assert(!self.conn.reply_open); // a reply from query() is open on the connection
-    if (self.pending_len >= max_commands) return error.TooManyCommands;
-    self.protocol().writeCommandNoFlush(args) catch |err| {
-        // Part of the command may already be in the buffer or sent.
-        self.healthy = false;
-        return switch (err) {
-            error.WriteFailed => self.conn.writer.err orelse error.WriteFailed,
-            else => err,
-        };
+    if (self.conn.broken) {
+        // A failed write cleared the connection's count.
+        self.pending_len = 0;
+        return error.ConnectionBroken;
+    }
+    self.checkOwner();
+    const count = self.pending_len;
+    if (count >= max_commands) return error.TooManyCommands;
+    protocol.writeCommand(&self.conn.writer.interface, args) catch |err| {
+        self.pending_len = 0;
+        return self.conn.writeFailed(err);
     };
-    self.pending_buf[self.pending_len] = resp_type;
-    self.pending_len += 1;
+    self.pending_buf[count] = resp_type;
+    self.pending_len = count + 1;
+    self.conn.pipelined = count + 1;
 }
 
 /// Read one reply. A Redis error reply becomes `.redis_error`.
-fn readResponse(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) (Protocol.Error || error{OutOfMemory})!Result {
-    const p = self.protocol();
-    const result: (Protocol.Error || error{OutOfMemory})!Result = switch (resp_type) {
-        .simple_string => if (p.readSimpleStringResponse()) .ok else |err| err,
-        .ok_or_nil => if (p.readOkOrNilResponse()) .ok else |err| err,
-        .integer => if (p.readIntegerResponse()) |v| .{ .integer = v } else |err| err,
-        .bulk_string => if (p.readBulkStringResponseAlloc(allocator)) |v| .{ .bulk_string = v } else |err| err,
+fn readResult(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) !Result {
+    var reply = self.conn.openReply();
+    defer reply.deinit();
+    const result: (Reply.Error || error{OutOfMemory})!Result = switch (resp_type) {
+        .simple_string => if (protocol.readOk(&reply)) .ok else |err| err,
+        .ok_or_nil => if (protocol.readOkOrNil(&reply)) .ok else |err| err,
+        .integer => if (reply.readInteger()) |v| .{ .integer = v } else |err| err,
+        .bulk_string => if (protocol.readBulk(&reply, allocator)) |v| .{ .bulk_string = v } else |err| err,
     };
     return result catch |err| switch (err) {
         error.RedisError => .{ .redis_error = {} },
@@ -71,16 +95,11 @@ fn readResponse(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) 
 
 /// Read and discard `count` replies.
 fn skipReplies(self: *Pipeline, count: usize) !void {
-    const p = self.protocol();
-    for (0..count) |_| p.skipValue() catch |err| return self.mapReadError(err);
-}
-
-fn mapReadError(self: *Pipeline, err: anyerror) anyerror {
-    self.healthy = false;
-    return switch (err) {
-        error.ReadFailed => self.conn.reader.err orelse error.ReadFailed,
-        else => err,
-    };
+    for (0..count) |_| {
+        var reply = self.conn.openReply();
+        defer reply.deinit();
+        try reply.finish();
+    }
 }
 
 // --- Command queueing ---
@@ -207,26 +226,27 @@ pub fn dbSize(self: *Pipeline) !void {
 /// The results are allocated from `allocator` and owned by the caller. With
 /// an arena, free the arena. Otherwise use `freeResults`.
 ///
-/// If the allocator runs out of memory, the remaining replies are skipped and
-/// `error.OutOfMemory` is returned. The commands were still executed, and the
-/// connection and the pipeline can be used again.
+/// If reading a reply fails with an error that leaves the connection in step,
+/// such as running out of memory, the remaining replies are skipped and the
+/// error is returned. The commands were still executed, and the connection
+/// and the pipeline can be used again.
 pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
-    std.debug.assert(!self.conn.reply_open); // a reply from query() is open on the connection
     const count = self.pending_len;
+    if (self.conn.broken) {
+        self.pending_len = 0;
+        return error.ConnectionBroken;
+    }
+    self.checkOwner();
+    // From here on, the replies are read or the connection is broken.
+    self.pending_len = 0;
+    self.conn.pipelined = 0;
 
-    // Flush all buffered commands
-    self.protocol().writer.flush() catch |err| switch (err) {
-        error.WriteFailed => {
-            self.healthy = false;
-            return self.conn.writer.err orelse error.WriteFailed;
-        },
-    };
+    self.conn.writer.interface.flush() catch |err| return self.conn.writeFailed(err);
 
     // Some commands may already have been sent while queueing, so the replies
     // are read (or skipped) even if there is nowhere to store them.
     const results = allocator.alloc(Result, count) catch |err| {
         try self.skipReplies(count);
-        self.pending_len = 0;
         return err;
     };
     var done: usize = 0;
@@ -235,21 +255,14 @@ pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
         allocator.free(results);
     }
 
-    // Read all responses
     for (self.pending_buf[0..count], results) |resp_type, *result| {
-        result.* = self.readResponse(resp_type, allocator) catch |err| switch (err) {
-            // The reply that failed was skipped by the reader.
-            error.OutOfMemory => {
-                try self.skipReplies(count - done - 1);
-                self.pending_len = 0;
-                return err;
-            },
-            else => return self.mapReadError(err),
+        result.* = self.readResult(resp_type, allocator) catch |err| {
+            // The reply that failed was skipped by its deinit.
+            if (!self.conn.broken) try self.skipReplies(count - done - 1);
+            return err;
         };
         done += 1;
     }
-
-    self.pending_len = 0;
     return results;
 }
 
@@ -393,6 +406,39 @@ test "pipeline rejects a command over the limit without sending it" {
     try std.testing.expectEqualStrings("value", (try conn.getBuf(&buf, "pipe_limit")).?);
 }
 
+test "a failed write while queueing leaves the connection broken, not stuck" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    var pipe = Pipeline.init(&conn, null);
+    try pipe.ping();
+    // What queue() does when writing the next command fails.
+    try std.testing.expectEqual(error.WriteFailed, conn.writeFailed(error.WriteFailed));
+
+    try std.testing.expectError(error.ConnectionBroken, pipe.exec(std.testing.allocator));
+    try std.testing.expectError(error.ConnectionBroken, conn.ping());
+    try std.testing.expectError(error.ConnectionBroken, pipe.exec(std.testing.allocator));
+}
+
+test "an empty pipeline leaves another pipeline's commands alone" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    var a = Pipeline.init(&conn, null);
+    var b = Pipeline.init(&conn, null);
+    try a.ping();
+    // b has nothing queued, so dropping it doesn't touch a's commands.
+    b.deinit();
+    try std.testing.expect(!conn.broken);
+
+    const results = try a.exec(std.testing.allocator);
+    defer freeResults(std.testing.allocator, results);
+    try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
+    try conn.ping();
+}
+
 test "pipeline out of memory skips the remaining replies" {
     var conn: Connection = undefined;
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
@@ -418,7 +464,8 @@ test "pipeline out of memory skips the remaining replies" {
             break;
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expect(pipe.healthy);
+            try std.testing.expect(!conn.broken);
+            try std.testing.expectEqual(0, conn.pipelined);
             try std.testing.expectEqual(0, pipe.pending_len);
             try conn.ping();
         }

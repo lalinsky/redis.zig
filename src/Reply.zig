@@ -22,8 +22,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Connection = @import("Connection.zig");
 const Pool = @import("Pool.zig");
-const Protocol = @import("Protocol.zig");
-const Value = Protocol.Value;
+const Value = @import("protocol.zig").Value;
 
 const Reply = @This();
 
@@ -73,8 +72,9 @@ pub fn init(reader: *std.Io.Reader) Reply {
 
 /// Skip the unread part of the reply and give the connection back.
 ///
-/// For a reply from `Client.query`, the connection returns to the pool, or
-/// is closed if the reply couldn't be read to its end. If the task is
+/// If the reply couldn't be read to its end, the connection is marked
+/// broken. For a reply from `Client.query`, the connection returns to the
+/// pool, or is closed if it's broken. If the task is
 /// canceled while the rest is skipped, the cancelation is re-armed, so the
 /// caller still sees `error.Canceled` at its next cancelation point.
 pub fn deinit(self: *Reply) void {
@@ -87,7 +87,8 @@ pub fn deinit(self: *Reply) void {
     };
     if (self.conn) |conn| {
         conn.reply_open = false;
-        if (self.pool) |pool| pool.release(conn, !self.broken);
+        if (self.broken) conn.broken = true;
+        if (self.pool) |pool| pool.release(conn, !conn.broken);
     }
     self.* = undefined;
 }
@@ -236,7 +237,7 @@ fn skipTo(self: *Reply, target: usize) Error!void {
 }
 
 /// Read one value, including all elements of an array, into memory from
-/// `allocator`. Free it with `Protocol.freeValue`.
+/// `allocator`. Free it with `Value.deinit`.
 ///
 /// If reading fails with an error that leaves the cursor in step, the rest
 /// of the value is skipped.
@@ -260,7 +261,7 @@ fn readValueInner(self: *Reply, allocator: Allocator) (Error || error{OutOfMemor
             const items = try allocator.alloc(Value, len);
             var count: usize = 0;
             errdefer {
-                for (items[0..count]) |item| Protocol.freeValue(allocator, item);
+                for (items[0..count]) |item| item.deinit(allocator);
                 allocator.free(items);
             }
             for (items) |*item| {
@@ -379,6 +380,26 @@ test "read values borrowed" {
     // The next reply starts right after.
     var next_reply: Reply = .init(&reader);
     try std.testing.expectEqual(7, try next_reply.readInteger());
+}
+
+test "readValue" {
+    var reader: std.Io.Reader = .fixed("*5\r\n+OK\r\n-ERR no\r\n:42\r\n$3\r\nfoo\r\n*2\r\n$-1\r\n*0\r\n");
+    var reply: Reply = .init(&reader);
+
+    const value = try reply.readValue(std.testing.allocator);
+    defer value.deinit(std.testing.allocator);
+    try std.testing.expect(reply.done());
+
+    const items = try value.asArray();
+    try std.testing.expectEqual(5, items.len);
+    try std.testing.expectEqualStrings("OK", try items[0].asSimpleString());
+    try std.testing.expectEqualStrings("ERR no", items[1].err);
+    try std.testing.expectEqual(42, try items[2].asInteger());
+    try std.testing.expectEqualStrings("foo", (try items[3].asBulkString()).?);
+    const nested = try items[4].asArray();
+    try std.testing.expectEqual(2, nested.len);
+    try std.testing.expectEqual(null, try nested[0].asBulkString());
+    try std.testing.expectEqual(0, (try nested[1].asArray()).len);
 }
 
 test "readString accepts a status reply" {
