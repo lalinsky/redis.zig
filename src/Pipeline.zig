@@ -372,6 +372,40 @@ pub fn spop(self: *Pipeline, key: []const u8) !void {
     try self.queue(&.{ "SPOP", key }, .bulk_string);
 }
 
+// --- Sorted set commands ---
+
+pub fn zadd(self: *Pipeline, key: []const u8, members: []const Connection.MemberScore) !void {
+    var args_buf: [2 + 2 * Connection.max_keys][]const u8 = undefined;
+    var score_bufs: [Connection.max_keys][32]u8 = undefined;
+    try self.queue(try protocol.zaddArgs(&args_buf, &score_bufs, key, members), .integer);
+}
+
+pub fn zrem(self: *Pipeline, key: []const u8, members: []const []const u8) !void {
+    try self.keyListCommand("ZREM", key, members);
+}
+
+/// The score is returned as a string, `Result.bulk_string`, null if the
+/// member isn't in the sorted set.
+pub fn zscore(self: *Pipeline, key: []const u8, member: []const u8) !void {
+    try self.queue(&.{ "ZSCORE", key, member }, .bulk_string);
+}
+
+/// The new score is returned as a string, `Result.bulk_string`.
+pub fn zincrby(self: *Pipeline, key: []const u8, member: []const u8, delta: f64) !void {
+    var delta_buf: [32]u8 = undefined;
+    try self.queue(&.{ "ZINCRBY", key, protocol.formatFloat(&delta_buf, delta), member }, .bulk_string);
+}
+
+pub fn zcard(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "ZCARD", key }, .integer);
+}
+
+pub fn zcount(self: *Pipeline, key: []const u8, min: f64, max: f64) !void {
+    var min_buf: [32]u8 = undefined;
+    var max_buf: [32]u8 = undefined;
+    try self.queue(&.{ "ZCOUNT", key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max) }, .integer);
+}
+
 // --- Server commands ---
 
 pub fn ping(self: *Pipeline) !void {
@@ -636,6 +670,32 @@ test "pipeline string commands" {
     try std.testing.expectEqual(1, results[9].integer);
     try std.testing.expectEqualStrings("abcd", results[10].bulk_string.?);
     _ = try conn.del(&.{"pipe_str_float"});
+}
+
+test "pipeline sorted set commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{"pipe_zset"});
+
+    var pipe = Pipeline.init(&conn, null);
+    try pipe.zadd("pipe_zset", &.{ .{ .member = "a", .score = 1 }, .{ .member = "b", .score = 2 } });
+    try pipe.zincrby("pipe_zset", "a", 0.5);
+    try pipe.zscore("pipe_zset", "missing");
+    try pipe.zcount("pipe_zset", 0, std.math.inf(f64));
+    try pipe.zrem("pipe_zset", &.{"b"});
+    try pipe.zcard("pipe_zset");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const results = try pipe.exec(arena.allocator());
+
+    try std.testing.expectEqual(2, results[0].integer);
+    try std.testing.expectEqualStrings("1.5", results[1].bulk_string.?);
+    try std.testing.expectEqual(null, results[2].bulk_string);
+    try std.testing.expectEqual(2, results[3].integer);
+    try std.testing.expectEqual(1, results[4].integer);
+    try std.testing.expectEqual(1, results[5].integer);
 }
 
 test "pipeline error handling" {

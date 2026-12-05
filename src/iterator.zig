@@ -8,18 +8,22 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Reply = @import("Reply.zig");
-const FieldValue = @import("protocol.zig").FieldValue;
+const protocol = @import("protocol.zig");
+const FieldValue = protocol.FieldValue;
+const MemberScore = protocol.MemberScore;
 
 /// An iterator over the items of an array reply. `Item` is the type `next`
 /// returns:
 /// - `[]const u8`: strings, none of them nil (HKEYS, HVALS, LRANGE, SMEMBERS, ...)
 /// - `?[]const u8`: strings, null for a missing key or field (MGET, HMGET)
 /// - `FieldValue`: pairs of field and value (HGETALL)
+/// - `MemberScore`: pairs of member and score (ZRANGE ... WITHSCORES)
 pub fn Iterator(comptime Item: type) type {
     return struct {
         reply: Reply,
 
         const Self = @This();
+        const is_pair = Item == FieldValue or Item == MemberScore;
 
         /// The type `nextAlloc` returns: `Item` with the strings owned by
         /// the caller.
@@ -27,6 +31,7 @@ pub fn Iterator(comptime Item: type) type {
             []const u8 => []u8,
             ?[]const u8 => ?[]u8,
             FieldValue => FieldValue,
+            MemberScore => MemberScore,
             else => @compileError("redis: unsupported iterator item " ++ @typeName(Item)),
         };
 
@@ -36,7 +41,7 @@ pub fn Iterator(comptime Item: type) type {
             var self: Self = .{ .reply = reply };
             errdefer self.reply.deinit();
             const len = try self.reply.readArray() orelse 0;
-            if (Item == FieldValue and len % 2 != 0) return error.UnexpectedType;
+            if (is_pair and len % 2 != 0) return error.UnexpectedType;
             return self;
         }
 
@@ -49,7 +54,7 @@ pub fn Iterator(comptime Item: type) type {
         /// The number of items not read yet.
         pub fn remaining(self: *const Self) usize {
             const values = self.reply.remaining;
-            return if (Item == FieldValue) values / 2 else values;
+            return if (is_pair) values / 2 else values;
         }
 
         /// Return the next item, borrowed until the next call, or null after
@@ -68,6 +73,10 @@ pub fn Iterator(comptime Item: type) type {
                     const field, const value = try self.reply.readStringPair();
                     return .{ .field = field, .value = value };
                 },
+                MemberScore => {
+                    const member, const score = try self.reply.readStringPair();
+                    return .{ .member = member, .score = try protocol.parseFloat(score) };
+                },
                 else => unreachable,
             }
         }
@@ -83,6 +92,12 @@ pub fn Iterator(comptime Item: type) type {
                     const field, const value = try self.reply.readStringPairAlloc(allocator);
                     return .{ .field = field, .value = value };
                 },
+                MemberScore => {
+                    const member, const score = try self.reply.readStringPairAlloc(allocator);
+                    defer allocator.free(score);
+                    errdefer allocator.free(member);
+                    return .{ .member = member, .score = try protocol.parseFloat(score) };
+                },
                 else => unreachable,
             }
         }
@@ -92,6 +107,7 @@ pub fn Iterator(comptime Item: type) type {
 pub const StringIterator = Iterator([]const u8);
 pub const NullableStringIterator = Iterator(?[]const u8);
 pub const FieldValueIterator = Iterator(FieldValue);
+pub const MemberScoreIterator = Iterator(MemberScore);
 
 test "iterate over strings" {
     var reader: std.Io.Reader = .fixed("*3\r\n$1\r\na\r\n$-1\r\n$2\r\nbc\r\n");
@@ -131,6 +147,23 @@ test "iterate over pairs" {
     defer std.testing.allocator.free(second.value);
     try std.testing.expectEqualStrings("b", second.field);
     try std.testing.expectEqualStrings("2", second.value);
+    try std.testing.expectEqual(null, try it.next());
+}
+
+test "iterate over members and scores" {
+    var reader: std.Io.Reader = .fixed("*6\r\n$1\r\na\r\n$3\r\n1.5\r\n$1\r\nb\r\n$4\r\n-inf\r\n$1\r\nc\r\n$1\r\nx\r\n");
+    var it: MemberScoreIterator = try .init(.init(&reader));
+    defer it.deinit();
+
+    try std.testing.expectEqual(3, it.remaining());
+    const first = (try it.next()).?;
+    try std.testing.expectEqualStrings("a", first.member);
+    try std.testing.expectEqual(1.5, first.score);
+    const second = (try it.nextAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(second.member);
+    try std.testing.expectEqualStrings("b", second.member);
+    try std.testing.expectEqual(-std.math.inf(f64), second.score);
+    try std.testing.expectError(error.InvalidCharacter, it.nextAlloc(std.testing.allocator));
     try std.testing.expectEqual(null, try it.next());
 }
 

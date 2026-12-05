@@ -9,7 +9,7 @@ Works with Zig 0.16 and 0.17.
 - Async I/O via std.Io
 - Connection pooling
 - RESP2 protocol implementation
-- String, key, hash, list and set commands
+- String, key, hash, list, set and sorted set commands
 - Iterators and borrowed values that read replies without allocating
 - Retry logic with configurable attempts and intervals
 
@@ -57,8 +57,8 @@ pub fn main(init: std.process.Init) !void {
 
 Commands are named after the Redis commands, in lowercase (`hgetall`,
 `incrbyfloat`, `hsetnx`). `setnx`, `setxx` and `setget` are SET with the NX,
-XX or GET option. `Alloc`, `Buf` and `Count` suffixes mark variants of the
-same command, and `keyType` stands for TYPE, a keyword in Zig.
+XX or GET option. `Alloc`, `Buf`, `Count` and `WithScores` suffixes mark
+variants of the same command, and `keyType` stands for TYPE, a keyword in Zig.
 
 ### Memory
 
@@ -182,6 +182,22 @@ be longer than it.
 - `sinter(keys)`, `sunion(keys)`, `sdiff(keys)` - Iterate over the intersection, union or difference of sets
 - `spop(key)` - Remove and return a random member, also as `spopAlloc`/`spopBuf`
 
+### Sorted Set Commands
+
+Scores are `f64`; `std.math.inf(f64)` works as an open end of a range.
+
+- `zadd(key, members)` - Add members or update their scores, as `redis.MemberScore` pairs
+- `zrem(key, members)` - Remove members
+- `zscore(key, member)` - Get the score of a member
+- `zincrby(key, member, delta)` - Increment the score of a member
+- `zcard(key)` - Get the number of members
+- `zcount(key, min, max)` - Count the members with a score in a range
+- `zrank(key, member)`, `zrevrank(key, member)` - Get the index of a member, from the lowest or highest score
+- `zrange(key, start, stop)`, `zrevrange(key, start, stop)` - Iterate over members by index
+- `zrangebyscore(key, min, max)` - Iterate over members by score
+- `zrangeWithScores`, `zrevrangeWithScores`, `zrangebyscoreWithScores` - The same, as `redis.MemberScore` pairs
+- `zpopmin(key, count)`, `zpopmax(key, count)` - Remove and iterate over the members with the lowest or highest scores
+
 ### Query Cursor
 
 `query(name, args)` sends a command and returns a `redis.Reply` cursor that
@@ -298,7 +314,6 @@ zig build run
 
 - [ ] Pub/Sub support
 - [ ] Transaction support (MULTI/EXEC)
-- [ ] Sorted set commands
 - [ ] Lua scripting support
 - [ ] Cluster support
 
