@@ -142,6 +142,16 @@ sending (the SUBSCRIBE and UNSUBSCRIBE families, MONITOR, SYNC), aren't
 supported until there's an API for them: they are a compile error on
 `Client.query`, and `Connection.query` returns `error.UnsupportedCommand`.
 
+### Pipelining
+
+Queue commands on a `Pipeline` and send them together with
+`exec(allocator)`. It returns one `Pipeline.Result` per command. With an
+arena, free the arena; otherwise use `Pipeline.freeResults`.
+
+Until `exec` reads the replies, the connection can't run other commands. A
+pipeline dropped with commands still queued breaks its connection, since
+part of them may already be sent.
+
 ### Errors and Retries
 
 An error that leaves the connection in step with the server, such as a Redis
@@ -154,16 +164,6 @@ aren't retried, and `query` is retried only until its reply starts to
 arrive. The command may already have run, so a retry can apply it twice.
 Set `retry_attempts = 0` where that matters. On a dedicated `Connection`,
 commands then return `error.ConnectionBroken`; close it and connect again.
-
-### Pipelining
-
-Queue commands on a `Pipeline` and send them together with
-`exec(allocator)`. It returns one `Pipeline.Result` per command. With an
-arena, free the arena; otherwise use `Pipeline.freeResults`.
-
-Until `exec` reads the replies, the connection can't run other commands. A
-pipeline dropped with commands still queued breaks its connection, since
-part of them may already be sent.
 
 ### Server Commands
 
