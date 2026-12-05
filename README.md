@@ -27,7 +27,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.deinit();
 
     // Set a value
-    try client.set("hello", "world", .{});
+    try client.set("hello", "world", .none);
 
     // Get a value, borrowed from the connection until deinit
     {
@@ -44,10 +44,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Set with expiration
-    try client.set("temp", "data", .{ .ex = 60 });
+    try client.set("temp", "data", .{ .in = .fromSeconds(60) });
 
     // Increment a counter
-    try client.set("counter", "0", .{});
+    try client.set("counter", "0", .none);
     const val = try client.incrBy("counter", 5);
     std.debug.print("Counter: {d}\n", .{val});
 }
@@ -101,8 +101,8 @@ slices of the connection's read buffer, so they can be at most
 `read_buffer_size` bytes (4096 by default), including protocol overhead.
 Size it for the largest value you want to borrow, and use the `Alloc` or
 `Buf` variants for anything larger. Each connection has its own buffer.
-Pops and `getdel` remove the value before it's read, so one that can't be
-read (too large, out of memory, a broken connection) is lost. Use
+Pops, `getdel` and `setget` remove the value before it's read, so one that
+can't be read (too large, out of memory, a broken connection) is lost. Use
 `lpopAlloc`, `getdelAlloc` and the like if values can be larger than the
 buffer.
 
@@ -110,8 +110,10 @@ buffer.
 
 - `get(key)`, `getAlloc(allocator, key)`, `getBuf(buf, key)` - Get the value of a key
 - `mget(keys)` - Iterate over the values of keys, null for a missing key
-- `set(key, value, opts)` - Set the string value of a key
-  - Options: `ex` (expire seconds), `px` (expire milliseconds), `keepttl` (keep the existing timeout), `nx` (only if not exists), `xx` (only if exists), `get` (return old value)
+- `set(key, value, expiry)` - Set the string value of a key
+  - `expiry` is a `redis.Expiry`: `.none`, `.keep_ttl`, `.{ .in = duration }` or `.{ .at = timestamp }`
+- `setnx(key, value, expiry)`, `setxx(key, value, expiry)` - Set the value only if the key doesn't exist, or only if it does; returns whether it was set
+- `setget(key, value, expiry)` - Set the value and return the old one, also as `setgetAlloc`/`setgetBuf`
 - `mset(pairs)`, `msetnx(pairs)` - Set the values of keys (`msetnx` only if none exists), as `redis.KeyValue` pairs
 - `getdel(key)` - Get the value of a key and delete it, also as `getdelAlloc`/`getdelBuf`
 - `append(key, value)` - Append a value to a key

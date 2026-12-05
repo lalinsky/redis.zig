@@ -39,7 +39,7 @@ pub const Options = struct {
 };
 
 // Re-export types for convenience
-pub const SetOpts = Connection.SetOpts;
+pub const Expiry = Connection.Expiry;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
 pub const KeyValue = Connection.KeyValue;
@@ -222,8 +222,33 @@ pub fn getBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
     return self.withConnection(Connection.getBuf, .{ buf, key });
 }
 
-pub fn set(self: *Client, key: []const u8, value: []const u8, opts: SetOpts) !void {
-    return self.withConnection(Connection.set, .{ key, value, opts });
+pub fn set(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !void {
+    return self.withConnection(Connection.set, .{ key, value, expiry });
+}
+
+pub fn setnx(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !bool {
+    return self.withConnection(Connection.setnx, .{ key, value, expiry });
+}
+
+pub fn setxx(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !bool {
+    return self.withConnection(Connection.setxx, .{ key, value, expiry });
+}
+
+/// See `Connection.setget`. The result holds a pooled connection until
+/// `deinit`.
+pub fn setget(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !BorrowedString {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    const args = protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"});
+    return .init(try self.queryPooled("SET", args[1..]));
+}
+
+pub fn setgetAlloc(self: *Client, allocator: Allocator, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
+    return self.withConnection(Connection.setgetAlloc, .{ allocator, key, value, expiry });
+}
+
+pub fn setgetBuf(self: *Client, buf: []u8, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
+    return self.withConnection(Connection.setgetBuf, .{ buf, key, value, expiry });
 }
 
 /// See `Connection.mget`. The iterator holds a pooled connection until
@@ -625,7 +650,7 @@ test "Client get/set" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
     defer client.deinit();
 
-    try client.set("client_test_key", "client_test_value", .{});
+    try client.set("client_test_key", "client_test_value", .none);
 
     const value = try client.getAlloc(std.testing.allocator, "client_test_key");
     defer if (value) |v| std.testing.allocator.free(v);
@@ -638,7 +663,7 @@ test "Client get holds the connection until deinit" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
 
-    try client.set("client_borrowed", "value", .{});
+    try client.set("client_borrowed", "value", .none);
     {
         var value = try client.get("client_borrowed");
         defer value.deinit();
@@ -671,7 +696,7 @@ test "Client incr/decr" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
     defer client.deinit();
 
-    try client.set("client_counter", "100", .{});
+    try client.set("client_counter", "100", .none);
 
     const val1 = try client.incrBy("client_counter", 10);
     try std.testing.expectEqual(110, val1);
@@ -684,7 +709,7 @@ test "Client del" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
     defer client.deinit();
 
-    try client.set("client_delete_key", "to_delete", .{});
+    try client.set("client_delete_key", "to_delete", .none);
     const deleted = try client.del(&.{"client_delete_key"});
     try std.testing.expectEqual(1, deleted);
 
@@ -718,7 +743,7 @@ test "Client del/exists with too many keys" {
 test "Client closes the connection of a pipeline dropped with queued commands" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
-    try client.set("client_pipe_drop", "1", .{});
+    try client.set("client_pipe_drop", "1", .none);
     try std.testing.expect(!client.pool.isEmpty());
 
     {
@@ -752,7 +777,7 @@ test "Client connection reused after RedisError" {
     defer client.deinit();
 
     // Set a string value
-    try client.set("error_test_key", "not_a_number", .{});
+    try client.set("error_test_key", "not_a_number", .none);
 
     // Try to increment it - should error but connection should be reused
     _ = client.incr("error_test_key") catch {};
@@ -770,7 +795,7 @@ test "Client keeps the connection when getBuf runs out of space" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
 
-    try client.set("client_getbuf_key", "0123456789", .{});
+    try client.set("client_getbuf_key", "0123456789", .none);
 
     var buf: [4]u8 = undefined;
     try std.testing.expectError(error.ValueTooLarge, client.getBuf(&buf, "client_getbuf_key"));
@@ -784,8 +809,8 @@ test "Client query returns the connection when the reply is closed early" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
 
-    try client.set("client_query_a", "1", .{});
-    try client.set("client_query_b", "2", .{});
+    try client.set("client_query_a", "1", .none);
+    try client.set("client_query_b", "2", .none);
 
     {
         var reply = try client.query("MGET", &.{ "client_query_a", "client_query_missing", "client_query_b" });
@@ -812,8 +837,8 @@ test "Client query keeps the connection after a value too large to borrow" {
     defer client.deinit();
 
     const value: []const u8 = &@as([1000]u8, @splat('x'));
-    try client.set("client_query_big", value, .{});
-    try client.set("client_query_small", "small", .{});
+    try client.set("client_query_big", value, .none);
+    try client.set("client_query_small", "small", .none);
 
     const S = struct {
         fn read(c: *Client) !void {
@@ -929,7 +954,7 @@ test "retry after server restart" {
     defer client.deinit();
 
     // Set a key
-    try client.set("retry_test_key", "before_restart", .{});
+    try client.set("retry_test_key", "before_restart", .none);
 
     // Verify it's there
     var buf: [1024]u8 = undefined;
@@ -947,7 +972,7 @@ test "retry after server restart" {
     }.run, .{io});
 
     // Try immediately with stale connection - should fail and retry
-    try client.set("retry_test_key", "after_restart", .{});
+    try client.set("retry_test_key", "after_restart", .none);
 
     start_thread.join();
 

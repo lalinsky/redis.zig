@@ -106,6 +106,57 @@ pub fn pairArgs(buf: [][]const u8, name: []const u8, pairs: []const KeyValue) er
     return buf[0 .. 1 + 2 * pairs.len];
 }
 
+/// When a key set by SET expires.
+pub const Expiry = union(enum) {
+    /// No timeout. SET removes an existing one.
+    none,
+    /// Keep the key's existing timeout (KEEPTTL).
+    keep_ttl,
+    /// Expire after a duration. Sent as EX if it's whole seconds, otherwise
+    /// as PX, rounded up to milliseconds. Redis rejects one that isn't
+    /// positive.
+    in: std.Io.Duration,
+    /// Expire at a point in time on the `.real` clock, measured from the Unix
+    /// epoch. Sent as EXAT or PXAT, rounded like `in`. A time in the past
+    /// deletes the key.
+    at: std.Io.Timestamp,
+};
+
+/// Build the arguments of SET in `buf`, followed by `extra` options such as
+/// NX or GET.
+pub fn setArgs(buf: *[7][]const u8, num_buf: *[32]u8, key: []const u8, value: []const u8, expiry: Expiry, extra: []const []const u8) []const []const u8 {
+    std.debug.assert(extra.len <= 2);
+    buf[0..3].* = .{ "SET", key, value };
+    var len: usize = 3;
+    switch (expiry) {
+        .none => {},
+        .keep_ttl => {
+            buf[len] = "KEEPTTL";
+            len += 1;
+        },
+        .in => |duration| {
+            buf[len..][0..2].* = expiryArgs(num_buf, "EX", "PX", duration.nanoseconds);
+            len += 2;
+        },
+        .at => |timestamp| {
+            buf[len..][0..2].* = expiryArgs(num_buf, "EXAT", "PXAT", timestamp.nanoseconds);
+            len += 2;
+        },
+    }
+    @memcpy(buf[len..][0..extra.len], extra);
+    return buf[0 .. len + extra.len];
+}
+
+/// The option and value of a time in nanoseconds: whole seconds if exact,
+/// otherwise milliseconds rounded up.
+fn expiryArgs(buf: *[32]u8, seconds_name: []const u8, ms_name: []const u8, ns: i96) [2][]const u8 {
+    if (@mod(ns, std.time.ns_per_s) == 0) {
+        return .{ seconds_name, std.fmt.bufPrint(buf, "{d}", .{@divExact(ns, std.time.ns_per_s)}) catch unreachable };
+    }
+    const ms = @divFloor(ns, std.time.ns_per_ms) + @intFromBool(@mod(ns, std.time.ns_per_ms) != 0);
+    return .{ ms_name, std.fmt.bufPrint(buf, "{d}", .{ms}) catch unreachable };
+}
+
 /// Format an integer argument into `buf`.
 pub fn formatInt(buf: *[20]u8, n: anytype) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{n}) catch unreachable;
@@ -201,12 +252,18 @@ pub fn readOk(reply: *Reply) Reply.Error!void {
     _ = try reply.readStatus();
 }
 
-/// +OK, nil, or a bulk string, all of which are success. Used by SET, whose
-/// reply depends on its options.
-pub fn readOkOrNil(reply: *Reply) Reply.Error!void {
+/// The reply of SET with NX or XX: +OK if the value was set (true), nil if
+/// not (false).
+pub fn readOkOrNil(reply: *Reply) Reply.Error!bool {
     switch (try reply.peekKind()) {
-        .simple_string, .err => _ = try reply.readStatus(),
-        .bulk_string => try reply.skipValue(),
+        .simple_string, .err => {
+            _ = try reply.readStatus();
+            return true;
+        },
+        .bulk_string => {
+            if (try readBulk(reply) != null) return error.UnexpectedType;
+            return false;
+        },
         else => return error.UnexpectedType,
     }
 }
@@ -217,6 +274,28 @@ test "writeCommand" {
     try writeCommand(&writer, &.{ "SET", "k", "" });
     try writeNamedCommand(&writer, "GET", &.{"k"});
     try std.testing.expectEqualStrings("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", writer.buffered());
+}
+
+test "setArgs" {
+    var buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    const check = struct {
+        fn check(expected: []const []const u8, actual: []const []const u8) !void {
+            try std.testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
+        }
+    }.check;
+    try check(&.{ "SET", "k", "v" }, setArgs(&buf, &num_buf, "k", "v", .none, &.{}));
+    try check(&.{ "SET", "k", "v", "KEEPTTL", "NX" }, setArgs(&buf, &num_buf, "k", "v", .keep_ttl, &.{"NX"}));
+    try check(&.{ "SET", "k", "v", "EX", "60" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromSeconds(60) }, &.{}));
+    try check(&.{ "SET", "k", "v", "PX", "1500" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromMilliseconds(1500) }, &.{}));
+    try check(&.{ "SET", "k", "v", "PX", "1" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromNanoseconds(1) }, &.{}));
+    try check(&.{ "SET", "k", "v", "PX", "-1" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromNanoseconds(-1_500_000) }, &.{}));
+    try check(&.{ "SET", "k", "v", "EXAT", "1700000000" }, setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s) }, &.{}));
+    try check(
+        &.{ "SET", "k", "v", "PXAT", "39614081257132168796772", "XX", "GET" },
+        setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(std.math.maxInt(i96)) }, &.{ "XX", "GET" }),
+    );
 }
 
 test "formatFloat" {

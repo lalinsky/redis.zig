@@ -8,7 +8,7 @@ pub const Pool = @import("Pool.zig");
 pub const Reply = @import("Reply.zig");
 
 // Re-export types
-pub const SetOpts = Connection.SetOpts;
+pub const Expiry = Connection.Expiry;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
 pub const Value = @import("protocol.zig").Value;
