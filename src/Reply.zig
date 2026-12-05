@@ -71,9 +71,17 @@ pub fn init(reader: *std.Io.Reader) Reply {
 /// Skip the unread part of the reply and give the connection back.
 ///
 /// For a reply from `Client.query`, the connection returns to the pool, or
-/// is closed if the reply couldn't be read to its end.
+/// is closed if the reply couldn't be read to its end. If the task is
+/// canceled while the rest is skipped, the cancelation is re-armed, so the
+/// caller still sees `error.Canceled` at its next cancelation point.
 pub fn deinit(self: *Reply) void {
-    self.finish() catch {};
+    self.finish() catch |err| {
+        // deinit can't return the error. A cancelation is reported only
+        // once, so re-arm it for the caller's next cancelation point.
+        if (err == error.Canceled) {
+            if (self.conn) |conn| conn.io.recancel();
+        }
+    };
     if (self.conn) |conn| {
         conn.reply_open = false;
         if (self.pool) |pool| pool.release(conn, !self.broken);

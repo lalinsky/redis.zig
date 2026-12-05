@@ -104,18 +104,7 @@ fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply
     var attempts: usize = 0;
     while (true) {
         const conn = self.pool.acquire() catch |err| {
-            if (attempts < self.retry_attempts) {
-                attempts += 1;
-                log.debug("{s}:{d} acquire failed: {}, retry {d}/{d}", .{
-                    self.host,
-                    self.port,
-                    err,
-                    attempts,
-                    self.retry_attempts,
-                });
-                try self.io.sleep(self.retry_interval, .awake);
-                continue;
-            }
+            if (try self.retry(&attempts, "acquire", err)) continue;
             return err;
         };
 
@@ -125,18 +114,7 @@ fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply
             return result;
         } else |err| {
             self.pool.release(conn, false);
-            if (attempts < self.retry_attempts) {
-                attempts += 1;
-                log.debug("{s}:{d} query failed: {}, retry {d}/{d}", .{
-                    self.host,
-                    self.port,
-                    err,
-                    attempts,
-                    self.retry_attempts,
-                });
-                try self.io.sleep(self.retry_interval, .awake);
-                continue;
-            }
+            if (try self.retry(&attempts, "query", err)) continue;
             return err;
         }
     }
@@ -156,18 +134,7 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
     while (true) {
         log.debug("{s}:{d} attempt {d}", .{ self.host, self.port, attempts });
         const conn = self.pool.acquire() catch |err| {
-            if (attempts < self.retry_attempts) {
-                attempts += 1;
-                log.debug("{s}:{d} acquire failed: {}, retry {d}/{d}", .{
-                    self.host,
-                    self.port,
-                    err,
-                    attempts,
-                    self.retry_attempts,
-                });
-                try self.io.sleep(self.retry_interval, .awake);
-                continue;
-            }
+            if (try self.retry(&attempts, "acquire", err)) continue;
             return err;
         };
         var ok = false;
@@ -177,24 +144,31 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
         const result = @call(.auto, func, .{conn} ++ args) catch |err| {
             log.debug("{s}:{d} operation error: {}", .{ self.host, self.port, err });
             ok = Protocol.isResumable(err);
-            if (!ok and attempts < self.retry_attempts) {
-                attempts += 1;
-                log.debug("{s}:{d} operation failed: {}, retry {d}/{d}", .{
-                    self.host,
-                    self.port,
-                    err,
-                    attempts,
-                    self.retry_attempts,
-                });
-                try self.io.sleep(self.retry_interval, .awake);
-                continue;
-            }
+            if (!ok and try self.retry(&attempts, "operation", err)) continue;
             return err;
         };
         log.debug("{s}:{d} operation success", .{ self.host, self.port });
         ok = true;
         return result;
     }
+}
+
+/// Decide whether to try again after `err`, and if so, count the attempt and
+/// wait. A canceled task is never retried: `error.Canceled` is reported only
+/// once, so retrying would lose the cancelation.
+fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.Io.Cancelable!bool {
+    if (err == error.Canceled or attempts.* >= self.retry_attempts) return false;
+    attempts.* += 1;
+    log.debug("{s}:{d} {s} failed: {}, retry {d}/{d}", .{
+        self.host,
+        self.port,
+        what,
+        err,
+        attempts.*,
+        self.retry_attempts,
+    });
+    try self.io.sleep(self.retry_interval, .awake);
+    return true;
 }
 
 fn ReturnType(comptime func: anytype) type {
@@ -459,6 +433,39 @@ test "Client query returns the connection when the reply is closed early" {
     try std.testing.expect(!client.pool.isEmpty());
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("2", (try client.getBuf(&buf, "client_query_b")).?);
+}
+
+test "canceling a query isn't retried" {
+    const io = std.testing.io;
+    var client = try Client.init(std.testing.allocator, io, "127.0.0.1:26379", .{ .retry_attempts = 2 });
+    defer client.deinit();
+    _ = try client.del(&.{"client_cancel_list"});
+
+    const S = struct {
+        fn run(c: *Client) !?usize {
+            // Blocks for up to 2 seconds, since the list is empty.
+            var reply = try c.query("BLPOP", &.{ "client_cancel_list", "2" });
+            defer reply.deinit();
+            return reply.readArray();
+        }
+    };
+    const start = std.Io.Clock.awake.now(io);
+    var future = try io.concurrent(S.run, .{&client});
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try std.testing.expectError(error.Canceled, future.cancel(io));
+    // A retry would have waited for the BLPOP timeout.
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+}
+
+test "a canceled operation isn't retried" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .retry_attempts = 2 });
+    defer client.deinit();
+
+    var attempts: usize = 0;
+    try std.testing.expect(!try client.retry(&attempts, "operation", error.Canceled));
+    try std.testing.expectEqual(0, attempts);
+    try std.testing.expect(try client.retry(&attempts, "operation", error.ConnectionResetByPeer));
+    try std.testing.expectEqual(1, attempts);
 }
 
 test "retry after server restart" {

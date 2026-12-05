@@ -398,6 +398,30 @@ test "query" {
     try conn.ping();
 }
 
+test "canceling while a reply is skipped re-arms the cancelation" {
+    const io = std.testing.io;
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{"conn_cancel_list"});
+
+    const S = struct {
+        fn run(c: *Connection, _io: std.Io) !void {
+            // deinit blocks while it skips the reply, which takes up to 2
+            // seconds to arrive since the list is empty.
+            var reply = try c.query("BLPOP", &.{ "conn_cancel_list", "2" });
+            reply.deinit();
+            // The cancelation that interrupted deinit has to reach this.
+            try _io.sleep(.fromSeconds(10), .awake);
+        }
+    };
+    const start = std.Io.Clock.awake.now(io);
+    var future = try io.concurrent(S.run, .{ &conn, io });
+    try io.sleep(.fromMilliseconds(200), .awake);
+    try std.testing.expectError(error.Canceled, future.cancel(io));
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+}
+
 test "get non-existent key returns null" {
     var conn: Connection = undefined;
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
