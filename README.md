@@ -92,6 +92,37 @@ and the rest of the reply is skipped, so the connection stays usable.
 - `hvals(allocator, key)` - Get all values in a hash
 - `hmget(allocator, key, fields)` - Get the values of multiple hash fields
 
+### Query Cursor
+
+`query(args)` sends any command and returns a `redis.Reply` cursor that
+reads the reply straight from the connection, without allocating:
+
+```zig
+var reply = try client.query(&.{ "MGET", "a", "b", "c" });
+defer reply.deinit();
+
+const len = try reply.readArray() orelse return;
+for (0..len) |_| {
+    if (try reply.readString()) |value| {
+        std.debug.print("{s}\n", .{value});
+    }
+}
+```
+
+- Strings are borrowed from the connection's read buffer and stay valid
+  until the next read from the cursor, so they can be at most
+  `read_buffer_size` bytes long. Longer values return `error.ValueTooLarge`.
+  Use `readStringAlloc(allocator)` to copy a value, or to read one of any
+  size.
+- `readArray()` returns the number of items that follow. Read them one by
+  one with `readString`, `readInteger`, `readArray` and so on, or skip one
+  with `skipValue`. `peekKind()` tells what kind of value comes next, for
+  replies that come in more than one form.
+- The cursor holds the connection until `deinit`, which skips whatever
+  wasn't read, so you can stop reading at any point.
+- A Redis error reply returns `error.RedisError` from the read, also for an
+  element inside an array. Reading can continue with the next value.
+
 ### Pipelining
 
 Queue commands on a `Pipeline` and send them together with

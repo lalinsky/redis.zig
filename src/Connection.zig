@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Protocol = @import("Protocol.zig");
 const Pipeline = @import("Pipeline.zig");
+const Reply = @import("Reply.zig");
 
 const Connection = @This();
 
@@ -17,6 +18,8 @@ reader: std.Io.net.Stream.Reader,
 writer: std.Io.net.Stream.Writer,
 read_buffer: []u8,
 write_buffer: []u8,
+/// Set while a `Reply` from `query` is reading from the connection.
+reply_open: bool = false,
 
 pub const Options = struct {
     read_buffer_size: usize = 4096,
@@ -85,7 +88,19 @@ pub fn pipeline(self: *Connection) Pipeline {
     return Pipeline.init(self, null);
 }
 
+/// Send a command and return a cursor over its reply.
+///
+/// Values read from the cursor are borrowed from the connection's read
+/// buffer. The connection can't send other commands until the reply is
+/// closed with `Reply.deinit`, which skips whatever wasn't read.
+pub fn query(self: *Connection, args: []const []const u8) !Reply {
+    try self.call(Protocol.writeCommand, .{args});
+    self.reply_open = true;
+    return .{ .reader = &self.reader.interface, .conn = self };
+}
+
 fn call(self: *Connection, comptime func: anytype, args: anytype) !Payload(@TypeOf(func)) {
+    std.debug.assert(!self.reply_open); // the last reply from query() wasn't closed
     const p = self.protocol();
     return @call(.auto, func, .{p} ++ args) catch |err| {
         switch (err) {
@@ -347,6 +362,35 @@ test "getBuf" {
     // A value that doesn't fit is skipped and the connection stays usable.
     var small: [9]u8 = undefined;
     try std.testing.expectError(error.OutOfMemory, conn.getBuf(&small, "getbuf_key"));
+    try conn.ping();
+}
+
+test "query" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    try conn.set("query_a", "1", .{});
+    try conn.set("query_b", "two", .{});
+
+    {
+        var reply = try conn.query(&.{ "MGET", "query_a", "query_missing", "query_b" });
+        defer reply.deinit();
+
+        try std.testing.expectEqual(3, try reply.readArray());
+        try std.testing.expectEqualStrings("1", (try reply.readString()).?);
+        try std.testing.expectEqual(null, try reply.readString());
+        try std.testing.expectEqualStrings("two", (try reply.readString()).?);
+        try std.testing.expect(reply.done());
+    }
+
+    {
+        // A Redis error reply is read like any other value.
+        var reply = try conn.query(&.{ "INCR", "query_b" });
+        defer reply.deinit();
+        try std.testing.expectError(error.RedisError, reply.readInteger());
+    }
+
     try conn.ping();
 }
 

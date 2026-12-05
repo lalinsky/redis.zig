@@ -4,6 +4,7 @@ const Connection = @import("Connection.zig");
 const Pipeline = @import("Pipeline.zig");
 const Pool = @import("Pool.zig");
 const Protocol = @import("Protocol.zig");
+const Reply = @import("Reply.zig");
 
 const log = std.log.scoped(.redis);
 
@@ -63,6 +64,66 @@ pub fn deinit(self: *Client) void {
 pub fn pipeline(self: *Client) !Pipeline {
     const conn = try self.pool.acquire();
     return Pipeline.init(conn, &self.pool);
+}
+
+/// Send a command and return a cursor over its reply.
+///
+/// The cursor holds a connection from the pool until `Reply.deinit`, which
+/// skips whatever wasn't read and returns the connection. Values read from
+/// the cursor are borrowed from the connection's read buffer, so they can be
+/// at most `Options.read_buffer_size` bytes long.
+///
+/// The command is retried like any other until its reply starts arriving.
+/// Errors while reading the reply are returned by the cursor.
+pub fn query(self: *Client, args: []const []const u8) !Reply {
+    var attempts: usize = 0;
+    while (true) {
+        const conn = self.pool.acquire() catch |err| {
+            if (attempts < self.retry_attempts) {
+                attempts += 1;
+                log.debug("{s}:{d} acquire failed: {}, retry {d}/{d}", .{
+                    self.host,
+                    self.port,
+                    err,
+                    attempts,
+                    self.retry_attempts,
+                });
+                try self.io.sleep(self.retry_interval, .awake);
+                continue;
+            }
+            return err;
+        };
+
+        if (startQuery(conn, args)) |reply| {
+            var result = reply;
+            result.pool = &self.pool;
+            return result;
+        } else |err| {
+            self.pool.release(conn, false);
+            if (attempts < self.retry_attempts) {
+                attempts += 1;
+                log.debug("{s}:{d} query failed: {}, retry {d}/{d}", .{
+                    self.host,
+                    self.port,
+                    err,
+                    attempts,
+                    self.retry_attempts,
+                });
+                try self.io.sleep(self.retry_interval, .awake);
+                continue;
+            }
+            return err;
+        }
+    }
+}
+
+/// Send the command and wait for its reply to start, so a stale connection
+/// is noticed while the command can still be retried.
+fn startQuery(conn: *Connection, args: []const []const u8) !Reply {
+    var reply = try conn.query(args);
+    errdefer conn.reply_open = false;
+    _ = try reply.peekKind();
+    return reply;
 }
 
 fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
@@ -351,6 +412,28 @@ test "Client keeps the connection when getBuf runs out of space" {
     // The value was skipped, so the connection went back to the pool.
     try std.testing.expect(!client.pool.isEmpty());
     try client.ping();
+}
+
+test "Client query returns the connection when the reply is closed early" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
+    defer client.deinit();
+
+    try client.set("client_query_a", "1", .{});
+    try client.set("client_query_b", "2", .{});
+
+    {
+        var reply = try client.query(&.{ "MGET", "client_query_a", "client_query_missing", "client_query_b" });
+        defer reply.deinit();
+
+        try std.testing.expect(client.pool.isEmpty());
+        try std.testing.expectEqual(3, try reply.readArray());
+        try std.testing.expectEqualStrings("1", (try reply.readString()).?);
+        // Stop here. deinit skips the rest.
+    }
+
+    try std.testing.expect(!client.pool.isEmpty());
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("2", (try client.getBuf(&buf, "client_query_b")).?);
 }
 
 test "retry after server restart" {
