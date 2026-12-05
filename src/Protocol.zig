@@ -14,18 +14,14 @@
 
 const std = @import("std");
 
+const Reply = @import("Reply.zig");
+
 const Protocol = @This();
 
 reader: *std.Io.Reader,
 writer: *std.Io.Writer,
 
-pub const Error = error{
-    RedisError,
-    ProtocolError,
-    UnexpectedType,
-    InvalidCharacter,
-    Overflow,
-} || std.Io.Reader.Error || std.Io.Reader.DelimiterError || std.Io.Writer.Error;
+pub const Error = Reply.Error || std.Io.Writer.Error;
 
 /// Returns true if the error leaves the connection usable: the whole reply
 /// was consumed, so the next reply can be read.
@@ -79,11 +75,21 @@ pub const Value = union(enum) {
 /// Write a RESP command as an array of bulk strings without flushing
 pub fn writeCommandNoFlush(self: Protocol, args: []const []const u8) Error!void {
     try self.writer.print("*{d}\r\n", .{args.len});
-    for (args) |arg| {
-        try self.writer.print("${d}\r\n", .{arg.len});
-        try self.writer.writeAll(arg);
-        try self.writer.writeAll("\r\n");
-    }
+    for (args) |arg| try self.writeBulkString(arg);
+}
+
+/// Write a command given as its name and arguments, and flush
+pub fn writeNamedCommand(self: Protocol, name: []const u8, args: []const []const u8) Error!void {
+    try self.writer.print("*{d}\r\n", .{1 + args.len});
+    try self.writeBulkString(name);
+    for (args) |arg| try self.writeBulkString(arg);
+    try self.writer.flush();
+}
+
+fn writeBulkString(self: Protocol, value: []const u8) Error!void {
+    try self.writer.print("${d}\r\n", .{value.len});
+    try self.writer.writeAll(value);
+    try self.writer.writeAll("\r\n");
 }
 
 /// Write a RESP command as an array of bulk strings and flush
@@ -93,112 +99,26 @@ pub fn writeCommand(self: Protocol, args: []const []const u8) Error!void {
 }
 
 // --- Reading (Decoding) ---
+//
+// Each reader reads one whole reply through a `Reply` cursor. On a resumable
+// error the rest of the reply is skipped, so the next reply can be read.
 
-/// Consume and validate a CRLF sequence
-fn consumeCRLF(self: Protocol) Error!void {
-    const crlf = try self.reader.take(2);
-    if (crlf[0] != '\r' or crlf[1] != '\n') return error.ProtocolError;
-}
-
-/// Read and discard one complete RESP value.
-pub fn skipValue(self: Protocol) Error!void {
-    const resp = try self.readResponseLine();
-    switch (resp.type_byte) {
-        '+', '-', ':' => {},
-        '$' => {
-            const len = try std.fmt.parseInt(i64, resp.data, 10);
-            if (len == -1) return;
-            if (len < 0) return error.ProtocolError;
-            try self.reader.discardAll(@intCast(len));
-            try self.consumeCRLF();
-        },
-        '*' => {
-            const len = try std.fmt.parseInt(i64, resp.data, 10);
-            if (len == -1) return;
-            if (len < 0) return error.ProtocolError;
-            try self.skipValues(@intCast(len));
-        },
-        else => return error.ProtocolError,
-    }
-}
-
-/// Read and discard `count` complete RESP values.
-fn skipValues(self: Protocol, count: usize) Error!void {
-    for (0..count) |_| try self.skipValue();
-}
-
-/// Called when reading an array element failed. If the error is resumable,
-/// the failed element was consumed, so skip the `remaining` elements after it
-/// to keep the connection usable.
-fn abortArray(self: Protocol, err: (Error || error{OutOfMemory}), remaining: usize) (Error || error{OutOfMemory}) {
-    if (isResumable(err)) self.skipValues(remaining) catch |skip_err| return skip_err;
+/// Skip the rest of the reply after a resumable error.
+fn abort(reply: *Reply, err: anytype) @TypeOf(err) {
+    if (isResumable(err)) reply.finish() catch |finish_err| return finish_err;
     return err;
 }
 
-/// Allocate a buffer for a bulk string body of the given size. If the
-/// allocation fails, the body is discarded before returning the error.
-fn allocBulkString(self: Protocol, allocator: std.mem.Allocator, size: usize) (Error || error{OutOfMemory})![]u8 {
-    return allocator.alloc(u8, size) catch |err| {
-        try self.reader.discardAll(size);
-        try self.consumeCRLF();
-        return err;
-    };
+/// Read and discard one complete reply.
+pub fn skipValue(self: Protocol) Error!void {
+    var reply = Reply.init(self.reader);
+    try reply.finish();
 }
 
 /// Read a RESP value. Caller owns returned memory.
 pub fn readValue(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})!Value {
-    const line = try self.reader.takeDelimiterInclusive('\n');
-    if (line.len < 2 or line[line.len - 2] != '\r') return error.ProtocolError;
-
-    const type_byte = line[0];
-    const data = line[1 .. line.len - 2]; // strip type byte and \r\n
-
-    return switch (type_byte) {
-        '+' => .{ .simple_string = try allocator.dupe(u8, data) },
-        '-' => .{ .err = try allocator.dupe(u8, data) },
-        ':' => .{ .integer = try std.fmt.parseInt(i64, data, 10) },
-        '$' => try self.readBulkString(allocator, data),
-        '*' => try self.readArray(allocator, data),
-        else => error.ProtocolError,
-    };
-}
-
-fn readBulkString(self: Protocol, allocator: std.mem.Allocator, len_str: []const u8) (Error || error{OutOfMemory})!Value {
-    const len = try std.fmt.parseInt(i64, len_str, 10);
-    if (len == -1) return .{ .bulk_string = null }; // nil
-    if (len < 0) return error.ProtocolError;
-
-    const size: usize = @intCast(len);
-    const buf = try self.allocBulkString(allocator, size);
-    errdefer allocator.free(buf);
-
-    try self.reader.readSliceAll(buf);
-    try self.consumeCRLF();
-
-    return .{ .bulk_string = buf };
-}
-
-fn readArray(self: Protocol, allocator: std.mem.Allocator, len_str: []const u8) (Error || error{OutOfMemory})!Value {
-    const len = try std.fmt.parseInt(i64, len_str, 10);
-    if (len == -1) return .{ .array = &.{} }; // nil array (empty slice)
-    if (len < 0) return error.ProtocolError;
-
-    const size: usize = @intCast(len);
-    const arr = allocator.alloc(Value, size) catch |err| return self.abortArray(err, size);
-    var initialized: usize = 0;
-    errdefer {
-        for (arr[0..initialized]) |elem| {
-            freeValue(allocator, elem);
-        }
-        allocator.free(arr);
-    }
-
-    for (arr) |*elem| {
-        elem.* = self.readValue(allocator) catch |err| return self.abortArray(err, size - initialized - 1);
-        initialized += 1;
-    }
-
-    return .{ .array = arr };
+    var reply = Reply.init(self.reader);
+    return reply.readValue(allocator) catch |err| abort(&reply, err);
 }
 
 /// Free memory allocated by readValue
@@ -217,69 +137,119 @@ pub fn freeValue(allocator: std.mem.Allocator, value: Value) void {
     }
 }
 
-// --- Response reading ---
-
-/// Read and validate a RESP status line, returning the type byte and data
-fn readResponseLine(self: Protocol) Error!struct { type_byte: u8, data: []const u8 } {
-    const line = try self.reader.takeDelimiterInclusive('\n');
-    if (line.len < 2 or line[line.len - 2] != '\r') return error.ProtocolError;
-    return .{ .type_byte = line[0], .data = line[1 .. line.len - 2] };
-}
-
 /// Read a simple string response (expects +OK)
 pub fn readSimpleStringResponse(self: Protocol) Error!void {
-    const resp = try self.readResponseLine();
-    if (resp.type_byte == '+') return;
-    if (resp.type_byte == '-') return error.RedisError;
-    return error.UnexpectedType;
+    var reply = Reply.init(self.reader);
+    _ = reply.readStatus() catch |err| return abort(&reply, err);
 }
 
 /// Read an integer response
 pub fn readIntegerResponse(self: Protocol) Error!i64 {
-    const resp = try self.readResponseLine();
-    if (resp.type_byte == ':') return try std.fmt.parseInt(i64, resp.data, 10);
-    if (resp.type_byte == '-') return error.RedisError;
-    return error.UnexpectedType;
+    var reply = Reply.init(self.reader);
+    return reply.readInteger() catch |err| abort(&reply, err);
 }
 
 /// Read a bulk string response, allocating memory from the given allocator
 /// Returns owned slice, or null for nil
 pub fn readBulkStringResponseAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})!?[]u8 {
-    const resp = try self.readResponseLine();
-    if (resp.type_byte == '$') {
-        const len = try std.fmt.parseInt(i64, resp.data, 10);
-        if (len == -1) return null;
-        if (len < 0) return error.ProtocolError;
+    var reply = Reply.init(self.reader);
+    return readBulk(&reply, allocator) catch |err| abort(&reply, err);
+}
 
-        const size: usize = @intCast(len);
-        const result = try self.allocBulkString(allocator, size);
-        errdefer allocator.free(result);
-
-        try self.reader.readSliceAll(result);
-        try self.consumeCRLF();
-
-        return result;
+/// Read a bulk string for a typed command. Unlike the cursor's
+/// `readStringAlloc`, a status reply is `error.UnexpectedType`: a command
+/// such as GET answers `+QUEUED` inside MULTI, which is not the value.
+fn readBulk(reply: *Reply, allocator: std.mem.Allocator) (Error || error{OutOfMemory})!?[]u8 {
+    if (try reply.peekKind() == .simple_string) {
+        _ = try reply.readStatus();
+        return error.UnexpectedType;
     }
-    if (resp.type_byte == '-') return error.RedisError;
-    return error.UnexpectedType;
+    return reply.readStringAlloc(allocator);
 }
 
 /// Read a response that may be +OK, nil, or a bulk string
 /// The response value is discarded
 pub fn readOkOrNilResponse(self: Protocol) Error!void {
-    const resp = try self.readResponseLine();
-    if (resp.type_byte == '+') return;
-    if (resp.type_byte == '$') {
-        const len = try std.fmt.parseInt(i64, resp.data, 10);
-        if (len == -1) return;
-        if (len < 0) return error.ProtocolError;
-        const size: usize = @intCast(len);
-        if (size > 0) try self.reader.discardAll(size);
-        try self.consumeCRLF();
-        return;
+    var reply = Reply.init(self.reader);
+    readOkOrNil(&reply) catch |err| return abort(&reply, err);
+}
+
+fn readOkOrNil(reply: *Reply) Error!void {
+    switch (try reply.peekKind()) {
+        .simple_string, .err => _ = try reply.readStatus(),
+        .bulk_string => try reply.skipValue(),
+        else => return error.UnexpectedType,
     }
-    if (resp.type_byte == '-') return error.RedisError;
-    return error.UnexpectedType;
+}
+
+/// Read a RESP array of non-null bulk strings, allocating memory
+pub fn readBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![][]u8 {
+    var reply = Reply.init(self.reader);
+    return readStrings(&reply, allocator) catch |err| abort(&reply, err);
+}
+
+fn readStrings(reply: *Reply, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![][]u8 {
+    const len = try reply.readArray() orelse return error.ProtocolError;
+    const items = try allocator.alloc([]u8, len);
+    var init: usize = 0;
+    errdefer {
+        for (items[0..init]) |item| allocator.free(item);
+        allocator.free(items);
+    }
+    for (items) |*item| {
+        item.* = try readBulk(reply, allocator) orelse return error.ProtocolError;
+        init += 1;
+    }
+    return items;
+}
+
+/// Read a RESP array of optional bulk strings (elements may be nil), allocating memory
+pub fn readOptBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![]?[]u8 {
+    var reply = Reply.init(self.reader);
+    return readOptStrings(&reply, allocator) catch |err| abort(&reply, err);
+}
+
+fn readOptStrings(reply: *Reply, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![]?[]u8 {
+    const len = try reply.readArray() orelse return error.ProtocolError;
+    const items = try allocator.alloc(?[]u8, len);
+    var init: usize = 0;
+    errdefer {
+        for (items[0..init]) |item| if (item) |s| allocator.free(s);
+        allocator.free(items);
+    }
+    for (items) |*item| {
+        item.* = try readBulk(reply, allocator);
+        init += 1;
+    }
+    return items;
+}
+
+/// Read a RESP array of alternating field/value bulk strings directly into []FieldValue
+pub fn readFieldPairsAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![]FieldValue {
+    var reply = Reply.init(self.reader);
+    return readFieldPairs(&reply, allocator) catch |err| abort(&reply, err);
+}
+
+fn readFieldPairs(reply: *Reply, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![]FieldValue {
+    const len = try reply.readArray() orelse return error.ProtocolError;
+    if (len % 2 != 0) return error.ProtocolError;
+    const pairs = try allocator.alloc(FieldValue, len / 2);
+    var init: usize = 0;
+    errdefer {
+        for (pairs[0..init]) |fv| {
+            allocator.free(fv.field);
+            allocator.free(fv.value);
+        }
+        allocator.free(pairs);
+    }
+    for (pairs) |*fv| {
+        const field = try readBulk(reply, allocator) orelse return error.ProtocolError;
+        errdefer allocator.free(field);
+        const value = try readBulk(reply, allocator) orelse return error.ProtocolError;
+        fv.* = .{ .field = field, .value = value };
+        init += 1;
+    }
+    return pairs;
 }
 
 // --- High-level command helpers ---
@@ -309,51 +279,6 @@ pub fn execBulkStringAlloc(self: Protocol, allocator: std.mem.Allocator, args: [
     return self.readBulkStringResponseAlloc(allocator);
 }
 
-/// Read a RESP array of non-null bulk strings, allocating memory
-pub fn readBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![][]u8 {
-    const resp = try self.readResponseLine();
-    if (resp.type_byte == '-') return error.RedisError;
-    if (resp.type_byte != '*') return error.UnexpectedType;
-    const len = try std.fmt.parseInt(i64, resp.data, 10);
-    if (len < 0) return error.ProtocolError;
-    if (len == 0) return try allocator.alloc([]u8, 0);
-    const size: usize = @intCast(len);
-    const result = allocator.alloc([]u8, size) catch |err| return self.abortArray(err, size);
-    var init: usize = 0;
-    errdefer {
-        for (result[0..init]) |s| allocator.free(s);
-        allocator.free(result);
-    }
-    for (result) |*item| {
-        const value = self.readBulkStringResponseAlloc(allocator) catch |err| return self.abortArray(err, size - init - 1);
-        item.* = value orelse return error.ProtocolError;
-        init += 1;
-    }
-    return result;
-}
-
-/// Read a RESP array of optional bulk strings (elements may be nil), allocating memory
-pub fn readOptBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![]?[]u8 {
-    const resp = try self.readResponseLine();
-    if (resp.type_byte == '-') return error.RedisError;
-    if (resp.type_byte != '*') return error.UnexpectedType;
-    const len = try std.fmt.parseInt(i64, resp.data, 10);
-    if (len < 0) return error.ProtocolError;
-    if (len == 0) return try allocator.alloc(?[]u8, 0);
-    const size: usize = @intCast(len);
-    const result = allocator.alloc(?[]u8, size) catch |err| return self.abortArray(err, size);
-    var init: usize = 0;
-    errdefer {
-        for (result[0..init]) |s| if (s) |str| allocator.free(str);
-        allocator.free(result);
-    }
-    for (result) |*item| {
-        item.* = self.readBulkStringResponseAlloc(allocator) catch |err| return self.abortArray(err, size - init - 1);
-        init += 1;
-    }
-    return result;
-}
-
 /// Execute a command and read an array of non-null bulk strings
 pub fn execBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator, args: []const []const u8) (Error || error{OutOfMemory})![][]u8 {
     try self.writeCommand(args);
@@ -364,38 +289,6 @@ pub fn execBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator, ar
 pub fn execOptBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator, args: []const []const u8) (Error || error{OutOfMemory})![]?[]u8 {
     try self.writeCommand(args);
     return self.readOptBulkStringArrayAlloc(allocator);
-}
-
-/// Read a RESP array of alternating field/value bulk strings directly into []FieldValue
-pub fn readFieldPairsAlloc(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})![]FieldValue {
-    const resp = try self.readResponseLine();
-    if (resp.type_byte == '-') return error.RedisError;
-    if (resp.type_byte != '*') return error.UnexpectedType;
-    const total_len = try std.fmt.parseInt(i64, resp.data, 10);
-    if (total_len < 0 or @mod(total_len, 2) != 0) return error.ProtocolError;
-    const total: usize = @intCast(total_len);
-    const pair_count = total / 2;
-    const pairs = allocator.alloc(FieldValue, pair_count) catch |err| return self.abortArray(err, total);
-    var init: usize = 0;
-    errdefer {
-        for (pairs[0..init]) |fv| {
-            allocator.free(fv.field);
-            allocator.free(fv.value);
-        }
-        allocator.free(pairs);
-    }
-    for (pairs) |*fv| {
-        const field = self.readBulkStringResponseAlloc(allocator) catch |err| return self.abortArray(err, total - 2 * init - 1);
-        errdefer if (field) |s| allocator.free(s);
-        const value = self.readBulkStringResponseAlloc(allocator) catch |err| return self.abortArray(err, total - 2 * init - 2);
-        errdefer if (value) |s| allocator.free(s);
-        fv.* = .{
-            .field = field orelse return error.ProtocolError,
-            .value = value orelse return error.ProtocolError,
-        };
-        init += 1;
-    }
-    return pairs;
 }
 
 /// Execute a command and read alternating field/value pairs into []FieldValue
@@ -429,6 +322,15 @@ fn testProtocol(reader: *std.Io.Reader) Protocol {
         var writer: std.Io.Writer = .failing;
     };
     return .{ .reader = reader, .writer = &S.writer };
+}
+
+test "typed reads reject a status reply as a value" {
+    // GET inside MULTI answers +QUEUED.
+    var reader: std.Io.Reader = .fixed("+QUEUED\r\n");
+    try std.testing.expectError(error.UnexpectedType, testProtocol(&reader).readBulkStringResponseAlloc(std.testing.allocator));
+
+    reader = .fixed("*2\r\n$1\r\na\r\n+QUEUED\r\n");
+    try std.testing.expectError(error.UnexpectedType, testProtocol(&reader).readOptBulkStringArrayAlloc(std.testing.allocator));
 }
 
 test "error inside array consumes the whole reply" {

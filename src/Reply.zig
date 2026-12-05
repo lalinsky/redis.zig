@@ -1,0 +1,551 @@
+//! A cursor over one RESP reply, read straight from the connection.
+//!
+//! A reply is a tree: arrays contain values, which can be arrays again. The
+//! cursor reads it value by value. Strings are borrowed from the connection's
+//! read buffer and stay valid until the next call on the cursor, including
+//! `peekKind`, which may have to refill the buffer. A borrowed string can be
+//! at most as long as the read buffer. Use `readStringAlloc` or
+//! `readStringBuf` for values that may be longer, or that need to be kept.
+//!
+//! The cursor counts the values it hasn't read yet. `finish` (called by
+//! `deinit`) skips them, so the caller can stop reading at any point and the
+//! connection stays in step with the server.
+//!
+//! Errors that leave the cursor in step with the reply (a Redis error, an
+//! unexpected type, out of memory) consume the value that caused them.
+//! Reading can continue with the next value. `error.ValueTooLarge` consumes
+//! nothing, so the value can still be read with `readStringAlloc`.
+//! `error.EndOfReply` changes nothing either. Any other error breaks the
+//! connection.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Connection = @import("Connection.zig");
+const Pool = @import("Pool.zig");
+const Protocol = @import("Protocol.zig");
+const Value = Protocol.Value;
+
+const Reply = @This();
+
+reader: *std.Io.Reader,
+/// Values not read yet. A reply is one value; an array header of `n`
+/// elements replaces one value with `n`.
+remaining: usize = 1,
+/// Bytes of the last bulk string body still to be discarded, followed by
+/// its CRLF terminator. Reading the terminator is postponed so a borrowed
+/// body stays valid until the next read.
+pending: ?usize = null,
+/// Set when an error left the reply in an unknown state.
+broken: bool = false,
+conn: ?*Connection = null,
+pool: ?*Pool = null,
+
+pub const Error = error{
+    RedisError,
+    ProtocolError,
+    UnexpectedType,
+    InvalidCharacter,
+    Overflow,
+    /// The next string is longer than the read buffer (`readString`) or the
+    /// caller's buffer (`readStringBuf`). It is left unread.
+    ValueTooLarge,
+    /// All values of the reply were read.
+    EndOfReply,
+} || std.Io.Reader.Error || std.Io.Reader.DelimiterError || std.Io.net.Stream.Reader.Error;
+
+/// The type of the next value.
+pub const Kind = enum { simple_string, err, integer, bulk_string, array };
+
+/// The header of one value. A bulk string's body is left to be read.
+const Header = union(enum) {
+    simple_string: []const u8,
+    err: []const u8,
+    integer: i64,
+    bulk_string: usize,
+    nil_string,
+    array: usize,
+    nil_array,
+};
+
+pub fn init(reader: *std.Io.Reader) Reply {
+    return .{ .reader = reader };
+}
+
+/// Skip the unread part of the reply and give the connection back.
+///
+/// For a reply from `Client.query`, the connection returns to the pool, or
+/// is closed if the reply couldn't be read to its end. If the task is
+/// canceled while the rest is skipped, the cancelation is re-armed, so the
+/// caller still sees `error.Canceled` at its next cancelation point.
+pub fn deinit(self: *Reply) void {
+    self.finish() catch |err| {
+        // deinit can't return the error. A cancelation is reported only
+        // once, so re-arm it for the caller's next cancelation point.
+        if (err == error.Canceled) {
+            if (self.conn) |conn| conn.io.recancel();
+        }
+    };
+    if (self.conn) |conn| {
+        conn.reply_open = false;
+        if (self.pool) |pool| pool.release(conn, !self.broken);
+    }
+    self.* = undefined;
+}
+
+/// Read and discard the rest of the reply.
+pub fn finish(self: *Reply) Error!void {
+    if (self.broken) return error.ProtocolError;
+    while (self.remaining > 0) _ = self.readHeader() catch |err| return self.fail(err);
+    self.settle() catch |err| return self.fail(err);
+}
+
+/// True when every value of the reply was read.
+pub fn done(self: *const Reply) bool {
+    return self.remaining == 0;
+}
+
+/// Return the type of the next value without consuming it. A nil bulk
+/// string is `.bulk_string` and a nil array is `.array`.
+///
+/// This may refill the read buffer, so it invalidates borrowed strings like
+/// any other call on the cursor.
+pub fn peekKind(self: *Reply) Error!Kind {
+    if (self.broken) return error.ProtocolError;
+    if (self.remaining == 0) return error.EndOfReply;
+    self.settle() catch |err| return self.fail(err);
+    const byte = self.reader.peekByte() catch |err| return self.fail(err);
+    return switch (byte) {
+        '+' => .simple_string,
+        '-' => .err,
+        ':' => .integer,
+        '$' => .bulk_string,
+        '*' => .array,
+        else => self.fail(error.ProtocolError),
+    };
+}
+
+/// Read the header of an array and return the number of items that
+/// follow, or null for a nil array. Read the items one by one after it.
+pub fn readArray(self: *Reply) Error!?usize {
+    return switch (try self.nextHeader()) {
+        .array => |len| len,
+        .nil_array => null,
+        .err => error.RedisError,
+        else => |header| self.unexpected(header),
+    };
+}
+
+/// Read a string, borrowed until the next call on the cursor. Returns null
+/// for nil.
+///
+/// A string longer than the read buffer can't be borrowed. It returns
+/// `error.ValueTooLarge` and stays unread, so it can be read with
+/// `readStringAlloc` instead, or skipped.
+pub fn readString(self: *Reply) Error!?[]const u8 {
+    try self.checkFits(self.reader.buffer.len);
+    return switch (try self.nextHeader()) {
+        .bulk_string => |len| try self.borrowBody(len),
+        .simple_string => |s| s,
+        .nil_string => null,
+        .err => error.RedisError,
+        else => |header| self.unexpected(header),
+    };
+}
+
+/// Read a string into `buf` and return the part of `buf` it fills. Returns
+/// null for nil.
+///
+/// A string longer than `buf` returns `error.ValueTooLarge` and stays
+/// unread, so it can be read with `readStringAlloc` instead, or skipped.
+pub fn readStringBuf(self: *Reply, buf: []u8) Error!?[]u8 {
+    try self.checkFits(buf.len);
+    return switch (try self.nextHeader()) {
+        .bulk_string => |len| {
+            self.reader.readSliceAll(buf[0..len]) catch |err| return self.fail(err);
+            self.pending = 0;
+            self.settle() catch |err| return self.fail(err);
+            return buf[0..len];
+        },
+        .simple_string => |s| {
+            @memcpy(buf[0..s.len], s);
+            return buf[0..s.len];
+        },
+        .nil_string => null,
+        .err => error.RedisError,
+        else => |header| self.unexpected(header),
+    };
+}
+
+/// Read a string into memory from `allocator`. Returns null for nil. The
+/// value can be longer than the read buffer.
+pub fn readStringAlloc(self: *Reply, allocator: Allocator) (Error || error{OutOfMemory})!?[]u8 {
+    return switch (try self.nextHeader()) {
+        .simple_string => |s| try allocator.dupe(u8, s),
+        .bulk_string => |len| {
+            const buf = try allocator.alloc(u8, len);
+            errdefer allocator.free(buf);
+            self.reader.readSliceAll(buf) catch |err| return self.fail(err);
+            self.pending = 0;
+            self.settle() catch |err| return self.fail(err);
+            return buf;
+        },
+        .nil_string => null,
+        .err => error.RedisError,
+        else => |header| self.unexpected(header),
+    };
+}
+
+/// Read an integer.
+pub fn readInteger(self: *Reply) Error!i64 {
+    return switch (try self.nextHeader()) {
+        .integer => |n| n,
+        .err => error.RedisError,
+        else => |header| self.unexpected(header),
+    };
+}
+
+/// Read a status reply such as "OK", borrowed until the next read.
+pub fn readStatus(self: *Reply) Error![]const u8 {
+    return switch (try self.nextHeader()) {
+        .simple_string => |s| s,
+        .err => error.RedisError,
+        else => |header| self.unexpected(header),
+    };
+}
+
+/// Skip the rest of a value of the wrong type, so the error consumes the
+/// whole value: the elements of an array, the body of a bulk string.
+fn unexpected(self: *Reply, header: Header) Error {
+    switch (header) {
+        .array => |n| try self.skipTo(self.remaining - n),
+        else => {},
+    }
+    return error.UnexpectedType;
+}
+
+/// Skip one value, including all items of an array.
+pub fn skipValue(self: *Reply) Error!void {
+    if (self.remaining == 0) return error.EndOfReply;
+    try self.skipTo(self.remaining - 1);
+}
+
+/// Read headers until only `target` values remain.
+fn skipTo(self: *Reply, target: usize) Error!void {
+    while (self.remaining > target) _ = try self.nextHeader();
+    self.settle() catch |err| return self.fail(err);
+}
+
+/// Read one value, including all elements of an array, into memory from
+/// `allocator`. Free it with `Protocol.freeValue`.
+///
+/// If reading fails with an error that leaves the cursor in step, the rest
+/// of the value is skipped.
+pub fn readValue(self: *Reply, allocator: Allocator) (Error || error{OutOfMemory})!Value {
+    if (self.remaining == 0) return error.EndOfReply;
+    const target = self.remaining - 1;
+    return self.readValueInner(allocator) catch |err| {
+        if (!self.broken) try self.skipTo(target);
+        return err;
+    };
+}
+
+fn readValueInner(self: *Reply, allocator: Allocator) (Error || error{OutOfMemory})!Value {
+    switch (try self.peekKind()) {
+        .simple_string => return .{ .simple_string = try allocator.dupe(u8, try self.readStatus()) },
+        .err => return .{ .err = try allocator.dupe(u8, (try self.nextHeader()).err) },
+        .integer => return .{ .integer = try self.readInteger() },
+        .bulk_string => return .{ .bulk_string = try self.readStringAlloc(allocator) },
+        .array => {
+            const len = try self.readArray() orelse return .{ .array = &.{} };
+            const items = try allocator.alloc(Value, len);
+            var count: usize = 0;
+            errdefer {
+                for (items[0..count]) |item| Protocol.freeValue(allocator, item);
+                allocator.free(items);
+            }
+            for (items) |*item| {
+                item.* = try self.readValueInner(allocator);
+                count += 1;
+            }
+            return .{ .array = items };
+        },
+    }
+}
+
+/// Read the next header. A bulk string's body is marked to be discarded,
+/// unless the caller reads it.
+fn nextHeader(self: *Reply) Error!Header {
+    if (self.broken) return error.ProtocolError;
+    if (self.remaining == 0) return error.EndOfReply;
+    return self.readHeader() catch |err| self.fail(err);
+}
+
+fn readHeader(self: *Reply) Error!Header {
+    try self.settle();
+    const line = try self.reader.takeDelimiterInclusive('\n');
+    if (line.len < 3 or line[line.len - 2] != '\r') return error.ProtocolError;
+    const data = line[1 .. line.len - 2];
+
+    const result: Header = switch (line[0]) {
+        '+' => .{ .simple_string = data },
+        '-' => .{ .err = data },
+        ':' => .{ .integer = try std.fmt.parseInt(i64, data, 10) },
+        '$' => if (try parseLength(data)) |len| .{ .bulk_string = len } else .nil_string,
+        '*' => if (try parseLength(data)) |n| .{ .array = n } else .nil_array,
+        else => return error.ProtocolError,
+    };
+
+    self.remaining -= 1;
+    switch (result) {
+        .bulk_string => |len| self.pending = len,
+        .array => |n| self.remaining = std.math.add(usize, self.remaining, n) catch return error.ProtocolError,
+        else => {},
+    }
+    return result;
+}
+
+/// Parse the length of a bulk string or an array. Returns null for nil (-1).
+fn parseLength(data: []const u8) Error!?usize {
+    const len = try std.fmt.parseInt(i64, data, 10);
+    if (len == -1) return null;
+    if (len < 0) return error.ProtocolError;
+    return std.math.cast(usize, len) orelse error.Overflow;
+}
+
+/// Return the body of the bulk string whose header was just read, without
+/// copying it. Its terminator is read later, so the body stays in place.
+fn borrowBody(self: *Reply, len: usize) Error![]const u8 {
+    std.debug.assert(len <= self.reader.buffer.len); // checked by checkFits
+    const body = self.reader.take(len) catch |err| return self.fail(err);
+    self.pending = 0;
+    return body;
+}
+
+/// Return `error.ValueTooLarge`, without consuming anything, if the next
+/// value is a string longer than `max`. The header line is only peeked.
+fn checkFits(self: *Reply, max: usize) Error!void {
+    if (self.broken) return error.ProtocolError;
+    if (self.remaining == 0) return error.EndOfReply;
+    self.settle() catch |err| return self.fail(err);
+    const line = self.reader.peekDelimiterInclusive('\n') catch |err| return self.fail(err);
+    if (line.len < 3 or line[line.len - 2] != '\r') return;
+    const len = switch (line[0]) {
+        '+' => line.len - 3,
+        // A malformed length is reported when the header is read.
+        '$' => (parseLength(line[1 .. line.len - 2]) catch return) orelse return,
+        else => return,
+    };
+    if (len > max) return error.ValueTooLarge;
+}
+
+/// Discard the rest of the last bulk string and check its terminator.
+fn settle(self: *Reply) Error!void {
+    const len = self.pending orelse return;
+    try self.reader.discardAll(len);
+    const crlf = try self.reader.take(2);
+    if (crlf[0] != '\r' or crlf[1] != '\n') return error.ProtocolError;
+    self.pending = null;
+}
+
+/// Mark the reply as broken and return the error, replacing a generic read
+/// failure with the connection's own error.
+fn fail(self: *Reply, err: Error) Error {
+    self.broken = true;
+    if (self.conn) |conn| {
+        if (err == error.ReadFailed) {
+            if (conn.reader.err) |e| return e;
+        }
+    }
+    return err;
+}
+
+// --- Tests ---
+
+test "read values borrowed" {
+    var reader: std.Io.Reader = .fixed("*5\r\n$5\r\nhello\r\n:42\r\n$-1\r\n+OK\r\n*-1\r\n:7\r\n");
+    var reply: Reply = .init(&reader);
+
+    try std.testing.expectEqual(.array, try reply.peekKind());
+    try std.testing.expectEqual(5, try reply.readArray());
+    try std.testing.expectEqual(.bulk_string, try reply.peekKind());
+    try std.testing.expectEqualStrings("hello", (try reply.readString()).?);
+    try std.testing.expectEqual(42, try reply.readInteger());
+    try std.testing.expectEqual(null, try reply.readString());
+    try std.testing.expectEqualStrings("OK", try reply.readStatus());
+    try std.testing.expectEqual(null, try reply.readArray());
+    try std.testing.expect(reply.done());
+    try reply.finish();
+
+    // The next reply starts right after.
+    var next_reply: Reply = .init(&reader);
+    try std.testing.expectEqual(7, try next_reply.readInteger());
+}
+
+test "readString accepts a status reply" {
+    var reader: std.Io.Reader = .fixed("*2\r\n+PONG\r\n+OK\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    try std.testing.expectEqualStrings("PONG", (try reply.readString()).?);
+    const owned = (try reply.readStringAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(owned);
+    try std.testing.expectEqualStrings("OK", owned);
+}
+
+test "borrowed values can fill the whole read buffer" {
+    const value = "0123456789abcdef";
+    var buffer: [value.len]u8 = undefined;
+    var source: std.testing.Reader = .init(&buffer, &.{
+        .{ .buffer = "*3\r\n$16\r\n" ++ value ++ "\r\n$16\r\n" ++ value ++ "\r\n$17\r\n" ++ value ++ "!\r\n:7\r\n" },
+    });
+    var reply: Reply = .init(&source.interface);
+
+    try std.testing.expectEqual(3, try reply.readArray());
+    try std.testing.expectEqualStrings(value, (try reply.readString()).?);
+    try std.testing.expectEqualStrings(value, (try reply.readString()).?);
+
+    // A value longer than the buffer can't be borrowed. It stays unread, so
+    // it can be read another way.
+    try std.testing.expectError(error.ValueTooLarge, reply.readString());
+    try std.testing.expectError(error.ValueTooLarge, reply.readString());
+    try std.testing.expect(!reply.broken);
+    const owned = (try reply.readStringAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(owned);
+    try std.testing.expectEqualStrings(value ++ "!", owned);
+    try std.testing.expect(reply.done());
+    try reply.finish();
+
+    var next_reply: Reply = .init(&source.interface);
+    try std.testing.expectEqual(7, try next_reply.readInteger());
+}
+
+test "readStringBuf copies into a buffer and leaves values that don't fit" {
+    var reader: std.Io.Reader = .fixed("*4\r\n$5\r\nhello\r\n+OK\r\n$-1\r\n$6\r\nworld!\r\n");
+    var reply: Reply = .init(&reader);
+
+    var buf: [5]u8 = undefined;
+    _ = try reply.readArray();
+    try std.testing.expectEqualStrings("hello", (try reply.readStringBuf(&buf)).?);
+    try std.testing.expectEqualStrings("OK", (try reply.readStringBuf(&buf)).?);
+    try std.testing.expectEqual(null, try reply.readStringBuf(&buf));
+    try std.testing.expectError(error.ValueTooLarge, reply.readStringBuf(&buf));
+    try std.testing.expect(!reply.broken);
+    var big: [6]u8 = undefined;
+    try std.testing.expectEqualStrings("world!", (try reply.readStringBuf(&big)).?);
+    try std.testing.expect(reply.done());
+}
+
+test "readStringBuf leaves a status line that doesn't fit" {
+    var reader: std.Io.Reader = .fixed("*3\r\n+TOOLONG\r\n$0\r\n\r\n$1\r\nx\r\n");
+    var reply: Reply = .init(&reader);
+
+    var buf: [4]u8 = undefined;
+    _ = try reply.readArray();
+    try std.testing.expectError(error.ValueTooLarge, reply.readStringBuf(&buf));
+    try std.testing.expectEqualStrings("TOOLONG", try reply.readStatus());
+
+    var empty: [0]u8 = .{};
+    try std.testing.expectEqualStrings("", (try reply.readStringBuf(&empty)).?);
+    try std.testing.expectError(error.ValueTooLarge, reply.readStringBuf(&empty));
+    try std.testing.expectEqualStrings("x", (try reply.readStringBuf(&buf)).?);
+    try std.testing.expect(reply.done());
+}
+
+test "finish skips a value too large to borrow" {
+    var buffer: [8]u8 = undefined;
+    var source: std.testing.Reader = .init(&buffer, &.{
+        .{ .buffer = "*2\r\n$10\r\n0123456789\r\n$1\r\nx\r\n:7\r\n" },
+    });
+    var reply: Reply = .init(&source.interface);
+
+    _ = try reply.readArray();
+    try std.testing.expectError(error.ValueTooLarge, reply.readString());
+    try reply.skipValue();
+    try std.testing.expectEqualStrings("x", (try reply.readString()).?);
+    try reply.finish();
+
+    var next_reply: Reply = .init(&source.interface);
+    try std.testing.expectEqual(7, try next_reply.readInteger());
+}
+
+test "finish skips what wasn't read" {
+    var reader: std.Io.Reader = .fixed("*3\r\n$1\r\na\r\n*2\r\n$1\r\nb\r\n:1\r\n$1\r\nc\r\n:7\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    try std.testing.expectEqualStrings("a", (try reply.readString()).?);
+    _ = try reply.readArray();
+    try reply.finish();
+
+    var next_reply: Reply = .init(&reader);
+    try std.testing.expectEqual(7, try next_reply.readInteger());
+}
+
+test "skip a nested value" {
+    var reader: std.Io.Reader = .fixed("*3\r\n*2\r\n:1\r\n$1\r\nx\r\n$1\r\ny\r\n:3\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    try reply.skipValue();
+    try std.testing.expectEqualStrings("y", (try reply.readString()).?);
+    try std.testing.expectEqual(3, try reply.readInteger());
+    try std.testing.expect(reply.done());
+    try std.testing.expectError(error.EndOfReply, reply.readInteger());
+}
+
+test "errors that consume the value keep the cursor in step" {
+    var reader: std.Io.Reader = .fixed("*5\r\n-ERR x\r\n$3\r\nabc\r\n*2\r\n:2\r\n*1\r\n:3\r\n$3\r\ndef\r\n:1\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    // An error element, such as a failed command inside MULTI/EXEC.
+    try std.testing.expectError(error.RedisError, reply.readInteger());
+    try std.testing.expectError(error.UnexpectedType, reply.readInteger());
+    // An unexpected array is skipped with all its elements.
+    try std.testing.expectError(error.UnexpectedType, reply.readString());
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, reply.readStringAlloc(failing.allocator()));
+    try std.testing.expectEqual(1, try reply.readInteger());
+    try std.testing.expect(reply.done());
+}
+
+test "readValue skips the rest of the value when out of memory" {
+    var reader: std.Io.Reader = .fixed("*2\r\n*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n:1\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, reply.readValue(failing.allocator()));
+    try std.testing.expectEqual(1, try reply.readInteger());
+}
+
+test "a broken terminator breaks the reply" {
+    var reader: std.Io.Reader = .fixed("*2\r\n$1\r\nx\r:$1\r\ny\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    try std.testing.expectEqualStrings("x", (try reply.readString()).?);
+    // The terminator is checked when the next value is read.
+    try std.testing.expectError(error.ProtocolError, reply.readString());
+    try std.testing.expect(reply.broken);
+    try std.testing.expectError(error.ProtocolError, reply.finish());
+}
+
+test "a nil string and a nil array are different types" {
+    var reader: std.Io.Reader = .fixed("*2\r\n$-1\r\n*-1\r\n");
+    var reply: Reply = .init(&reader);
+
+    _ = try reply.readArray();
+    try std.testing.expectError(error.UnexpectedType, reply.readArray());
+    try std.testing.expectError(error.UnexpectedType, reply.readString());
+    try std.testing.expect(reply.done());
+}
+
+test "a length that doesn't fit in usize is an error" {
+    var reader: std.Io.Reader = .fixed("$5000000000\r\n");
+    var reply: Reply = .init(&reader);
+
+    // On 64-bit targets the length fits, but the value can't be borrowed.
+    const expected = if (@sizeOf(usize) >= 8) error.ValueTooLarge else error.Overflow;
+    try std.testing.expectError(expected, reply.readString());
+}

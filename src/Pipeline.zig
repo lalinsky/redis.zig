@@ -40,6 +40,7 @@ fn protocol(self: *Pipeline) Protocol {
 /// Write a command to the connection's buffer and record the type of its reply.
 /// The limit is checked first, so a rejected command never reaches the connection.
 fn queue(self: *Pipeline, args: []const []const u8, resp_type: ResponseType) !void {
+    std.debug.assert(!self.conn.reply_open); // a reply from query() is open on the connection
     if (self.pending_len >= max_commands) return error.TooManyCommands;
     self.protocol().writeCommandNoFlush(args) catch |err| {
         // Part of the command may already be in the buffer or sent.
@@ -210,6 +211,7 @@ pub fn dbSize(self: *Pipeline) !void {
 /// `error.OutOfMemory` is returned. The commands were still executed, and the
 /// connection and the pipeline can be used again.
 pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
+    std.debug.assert(!self.conn.reply_open); // a reply from query() is open on the connection
     const count = self.pending_len;
 
     // Flush all buffered commands

@@ -4,6 +4,7 @@ const Connection = @import("Connection.zig");
 const Pipeline = @import("Pipeline.zig");
 const Pool = @import("Pool.zig");
 const Protocol = @import("Protocol.zig");
+const Reply = @import("Reply.zig");
 
 const log = std.log.scoped(.redis);
 
@@ -24,6 +25,11 @@ pub const Options = struct {
     connect_timeout: std.Io.Timeout = .none,
     read_timeout: std.Io.Timeout = .none,
     write_timeout: std.Io.Timeout = .none,
+    /// How many times a command is sent again after it fails with any error
+    /// other than a Redis error reply, out of memory or a cancelation. The
+    /// command may already have run when the error happens, so a retry can
+    /// apply it twice, such as an INCR or an LPUSH. Set it to 0 if that is
+    /// not acceptable.
     retry_attempts: usize = 2,
     retry_interval: std.Io.Duration = .{ .nanoseconds = 0 },
 };
@@ -65,23 +71,84 @@ pub fn pipeline(self: *Client) !Pipeline {
     return Pipeline.init(conn, &self.pool);
 }
 
+/// Commands that change the state of the connection they run on. Pooled
+/// connections are shared, so these need a dedicated `Connection`. The list
+/// can't be complete; the rule is what matters.
+const stateful_commands = [_][]const u8{
+    "MULTI",        "EXEC",      "DISCARD",    "WATCH",       "UNWATCH",
+    "SELECT",       "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",  "MONITOR",
+    "HELLO",        "AUTH",      "RESET",      "CLIENT",      "QUIT",
+    "SYNC",         "PSYNC",     "REPLCONF",   "UNSUBSCRIBE", "PUNSUBSCRIBE",
+    "SUNSUBSCRIBE",
+};
+
+/// Send a command and return a cursor over its reply.
+///
+/// The cursor holds a connection from the pool until `Reply.deinit`, which
+/// skips whatever wasn't read and returns the connection. Strings read with
+/// `Reply.readString` are borrowed from the connection's read buffer, so
+/// they can be at most `Options.read_buffer_size` bytes long. Use
+/// `Reply.readStringAlloc` or `Reply.readStringBuf` for longer ones.
+///
+/// The command name has to be known at compile time. Commands that change
+/// the connection's state (MULTI, SELECT, SUBSCRIBE and others) would leave
+/// that state on a connection the pool hands out again, so they are a
+/// compile error here. `SCRIPT DEBUG`, whose subcommand is only known at
+/// runtime, returns `error.StatefulCommand`. Run these, or commands whose
+/// name is only known at runtime, on a dedicated `Connection`.
+///
+/// The command is retried like any other until its reply starts arriving,
+/// so it may run twice; see `Options.retry_attempts`. Errors while reading
+/// the reply are returned by the cursor.
+pub fn query(self: *Client, comptime name: []const u8, args: []const []const u8) !Reply {
+    comptime for (stateful_commands) |command| {
+        if (std.ascii.eqlIgnoreCase(name, command)) {
+            @compileError("redis: " ++ name ++ " changes the connection's state, so it can't run on a pooled connection. Use a dedicated Connection.");
+        }
+    };
+    // SCRIPT LOAD and the like are fine, but SCRIPT DEBUG puts the
+    // connection into debug mode. The subcommand is only known at runtime.
+    if (comptime std.ascii.eqlIgnoreCase(name, "SCRIPT")) {
+        if (args.len > 0 and std.ascii.eqlIgnoreCase(args[0], "DEBUG")) return error.StatefulCommand;
+    }
+    return self.queryPooled(name, args);
+}
+
+fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply {
+    var attempts: usize = 0;
+    while (true) {
+        const conn = self.pool.acquire() catch |err| {
+            if (try self.retry(&attempts, "acquire", err)) continue;
+            return err;
+        };
+
+        if (startQuery(conn, name, args)) |reply| {
+            var result = reply;
+            result.pool = &self.pool;
+            return result;
+        } else |err| {
+            self.pool.release(conn, false);
+            if (try self.retry(&attempts, "query", err)) continue;
+            return err;
+        }
+    }
+}
+
+/// Send the command and wait for its reply to start, so a stale connection
+/// is noticed while the command can still be retried.
+fn startQuery(conn: *Connection, name: []const u8, args: []const []const u8) !Reply {
+    var reply = try conn.query(name, args);
+    errdefer conn.reply_open = false;
+    _ = try reply.peekKind();
+    return reply;
+}
+
 fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
     var attempts: usize = 0;
     while (true) {
         log.debug("{s}:{d} attempt {d}", .{ self.host, self.port, attempts });
         const conn = self.pool.acquire() catch |err| {
-            if (attempts < self.retry_attempts) {
-                attempts += 1;
-                log.debug("{s}:{d} acquire failed: {}, retry {d}/{d}", .{
-                    self.host,
-                    self.port,
-                    err,
-                    attempts,
-                    self.retry_attempts,
-                });
-                try self.io.sleep(self.retry_interval, .awake);
-                continue;
-            }
+            if (try self.retry(&attempts, "acquire", err)) continue;
             return err;
         };
         var ok = false;
@@ -91,24 +158,31 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
         const result = @call(.auto, func, .{conn} ++ args) catch |err| {
             log.debug("{s}:{d} operation error: {}", .{ self.host, self.port, err });
             ok = Protocol.isResumable(err);
-            if (!ok and attempts < self.retry_attempts) {
-                attempts += 1;
-                log.debug("{s}:{d} operation failed: {}, retry {d}/{d}", .{
-                    self.host,
-                    self.port,
-                    err,
-                    attempts,
-                    self.retry_attempts,
-                });
-                try self.io.sleep(self.retry_interval, .awake);
-                continue;
-            }
+            if (!ok and try self.retry(&attempts, "operation", err)) continue;
             return err;
         };
         log.debug("{s}:{d} operation success", .{ self.host, self.port });
         ok = true;
         return result;
     }
+}
+
+/// Decide whether to try again after `err`, and if so, count the attempt and
+/// wait. A canceled task is never retried: `error.Canceled` is reported only
+/// once, so retrying would lose the cancelation.
+fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.Io.Cancelable!bool {
+    if (err == error.Canceled or attempts.* >= self.retry_attempts) return false;
+    attempts.* += 1;
+    log.debug("{s}:{d} {s} failed: {}, retry {d}/{d}", .{
+        self.host,
+        self.port,
+        what,
+        err,
+        attempts.*,
+        self.retry_attempts,
+    });
+    try self.io.sleep(self.retry_interval, .awake);
+    return true;
 }
 
 fn ReturnType(comptime func: anytype) type {
@@ -351,6 +425,94 @@ test "Client keeps the connection when getBuf runs out of space" {
     // The value was skipped, so the connection went back to the pool.
     try std.testing.expect(!client.pool.isEmpty());
     try client.ping();
+}
+
+test "Client query returns the connection when the reply is closed early" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
+    defer client.deinit();
+
+    try client.set("client_query_a", "1", .{});
+    try client.set("client_query_b", "2", .{});
+
+    {
+        var reply = try client.query("MGET", &.{ "client_query_a", "client_query_missing", "client_query_b" });
+        defer reply.deinit();
+
+        try std.testing.expect(client.pool.isEmpty());
+        try std.testing.expectEqual(3, try reply.readArray());
+        try std.testing.expectEqualStrings("1", (try reply.readString()).?);
+        // Stop here. deinit skips the rest.
+    }
+
+    try std.testing.expect(!client.pool.isEmpty());
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("2", (try client.getBuf(&buf, "client_query_b")).?);
+
+    try std.testing.expectError(error.StatefulCommand, client.query("SCRIPT", &.{ "debug", "yes" }));
+}
+
+test "Client query keeps the connection after a value too large to borrow" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{
+        .max_idle = 1,
+        .read_buffer_size = 64,
+    });
+    defer client.deinit();
+
+    const value: []const u8 = &@as([1000]u8, @splat('x'));
+    try client.set("client_query_big", value, .{});
+    try client.set("client_query_small", "small", .{});
+
+    const S = struct {
+        fn read(c: *Client) !void {
+            var reply = try c.query("MGET", &.{ "client_query_small", "client_query_big", "client_query_big" });
+            defer reply.deinit();
+            _ = try reply.readArray();
+            try std.testing.expectEqualStrings("small", (try reply.readString()).?);
+            try std.testing.expectError(error.ValueTooLarge, reply.readString());
+            const owned = (try reply.readStringAlloc(std.testing.allocator)).?;
+            defer std.testing.allocator.free(owned);
+            try std.testing.expectEqual(1000, owned.len);
+            // Left for deinit to skip.
+            _ = try reply.readString();
+        }
+    };
+    try std.testing.expectError(error.ValueTooLarge, S.read(&client));
+
+    try std.testing.expect(!client.pool.isEmpty());
+    try client.ping();
+}
+
+test "canceling a query isn't retried" {
+    const io = std.testing.io;
+    var client = try Client.init(std.testing.allocator, io, "127.0.0.1:26379", .{ .retry_attempts = 2 });
+    defer client.deinit();
+    _ = try client.del(&.{"client_cancel_list"});
+
+    const S = struct {
+        fn run(c: *Client) !?usize {
+            // Blocks for up to 2 seconds, since the list is empty.
+            var reply = try c.query("BLPOP", &.{ "client_cancel_list", "2" });
+            defer reply.deinit();
+            return reply.readArray();
+        }
+    };
+    const start = std.Io.Clock.awake.now(io);
+    var future = try io.concurrent(S.run, .{&client});
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try std.testing.expectError(error.Canceled, future.cancel(io));
+    // A retry would have waited for the BLPOP timeout.
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+}
+
+test "a canceled operation isn't retried" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .retry_attempts = 2 });
+    defer client.deinit();
+
+    var attempts: usize = 0;
+    try std.testing.expect(!try client.retry(&attempts, "operation", error.Canceled));
+    try std.testing.expectEqual(0, attempts);
+    try std.testing.expect(try client.retry(&attempts, "operation", error.ConnectionResetByPeer));
+    try std.testing.expectEqual(1, attempts);
 }
 
 test "retry after server restart" {
