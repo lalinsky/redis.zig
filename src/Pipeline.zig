@@ -18,8 +18,11 @@ const max_commands = 64;
 
 conn: *Connection,
 pool: ?*Pool,
-/// The kind of reply of each queued command; `conn.pipelined` of them.
+/// The kind of reply of each queued command.
 pending_buf: [max_commands]ResponseType = undefined,
+/// Commands queued by this pipeline and not executed yet. The connection
+/// counts them too, in `conn.pipelined`, so it can't run other commands.
+pending_len: usize = 0,
 
 pub const ResponseType = enum { simple_string, integer, bulk_string, ok_or_nil };
 
@@ -31,14 +34,21 @@ pub const Result = union(enum) {
 };
 
 pub fn init(conn: *Connection, pool: ?*Pool) Pipeline {
-    std.debug.assert(conn.pipelined == 0); // another Pipeline has commands queued on the connection
     return .{ .conn = conn, .pool = pool };
+}
+
+/// Check that no other pipeline queued commands on the connection, since
+/// their replies would be read in the wrong place.
+fn checkOwner(self: *Pipeline) void {
+    std.debug.assert(!self.conn.reply_open); // a Reply is open on the connection
+    std.debug.assert(self.conn.pipelined == self.pending_len); // another Pipeline has commands queued on the connection
 }
 
 /// Give the connection back. Commands queued but not executed may already
 /// be partly sent, so they leave the connection broken.
 pub fn deinit(self: *Pipeline) void {
-    if (self.conn.pipelined > 0) {
+    if (self.pending_len > 0) {
+        self.pending_len = 0;
         self.conn.pipelined = 0;
         self.conn.broken = true;
     }
@@ -50,12 +60,20 @@ pub fn deinit(self: *Pipeline) void {
 /// Write a command to the connection's buffer and record the type of its reply.
 /// The limit is checked first, so a rejected command never reaches the connection.
 fn queue(self: *Pipeline, args: []const []const u8, resp_type: ResponseType) !void {
-    std.debug.assert(!self.conn.reply_open); // a Reply is open on the connection
-    if (self.conn.broken) return error.ConnectionBroken;
-    const count = self.conn.pipelined;
+    if (self.conn.broken) {
+        // A failed write cleared the connection's count.
+        self.pending_len = 0;
+        return error.ConnectionBroken;
+    }
+    self.checkOwner();
+    const count = self.pending_len;
     if (count >= max_commands) return error.TooManyCommands;
-    protocol.writeCommand(&self.conn.writer.interface, args) catch |err| return self.conn.writeFailed(err);
+    protocol.writeCommand(&self.conn.writer.interface, args) catch |err| {
+        self.pending_len = 0;
+        return self.conn.writeFailed(err);
+    };
     self.pending_buf[count] = resp_type;
+    self.pending_len = count + 1;
     self.conn.pipelined = count + 1;
 }
 
@@ -213,13 +231,14 @@ pub fn dbSize(self: *Pipeline) !void {
 /// error is returned. The commands were still executed, and the connection
 /// and the pipeline can be used again.
 pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
-    std.debug.assert(!self.conn.reply_open); // a Reply is open on the connection
-    const count = self.conn.pipelined;
+    const count = self.pending_len;
     if (self.conn.broken) {
-        self.conn.pipelined = 0;
+        self.pending_len = 0;
         return error.ConnectionBroken;
     }
+    self.checkOwner();
     // From here on, the replies are read or the connection is broken.
+    self.pending_len = 0;
     self.conn.pipelined = 0;
 
     self.conn.writer.interface.flush() catch |err| return self.conn.writeFailed(err);
@@ -402,6 +421,24 @@ test "a failed write while queueing leaves the connection broken, not stuck" {
     try std.testing.expectError(error.ConnectionBroken, pipe.exec(std.testing.allocator));
 }
 
+test "an empty pipeline leaves another pipeline's commands alone" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    var a = Pipeline.init(&conn, null);
+    var b = Pipeline.init(&conn, null);
+    try a.ping();
+    // b has nothing queued, so dropping it doesn't touch a's commands.
+    b.deinit();
+    try std.testing.expect(!conn.broken);
+
+    const results = try a.exec(std.testing.allocator);
+    defer freeResults(std.testing.allocator, results);
+    try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
+    try conn.ping();
+}
+
 test "pipeline out of memory skips the remaining replies" {
     var conn: Connection = undefined;
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
@@ -429,6 +466,7 @@ test "pipeline out of memory skips the remaining replies" {
             try std.testing.expectEqual(error.OutOfMemory, err);
             try std.testing.expect(!conn.broken);
             try std.testing.expectEqual(0, conn.pipelined);
+            try std.testing.expectEqual(0, pipe.pending_len);
             try conn.ping();
         }
     }
