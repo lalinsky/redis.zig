@@ -94,9 +94,27 @@ pub fn writeNamedCommand(writer: *Writer, name: []const u8, args: []const []cons
     for (args) |arg| try writeBulkString(writer, arg);
 }
 
+/// Build the arguments of a command `name` followed by keys and values in
+/// `buf`.
+pub fn pairArgs(buf: [][]const u8, name: []const u8, pairs: []const KeyValue) error{TooManyKeys}![]const []const u8 {
+    if (1 + 2 * pairs.len > buf.len) return error.TooManyKeys;
+    buf[0] = name;
+    for (pairs, 0..) |pair, i| {
+        buf[1 + 2 * i] = pair.key;
+        buf[2 + 2 * i] = pair.value;
+    }
+    return buf[0 .. 1 + 2 * pairs.len];
+}
+
 /// Format an integer argument into `buf`.
 pub fn formatInt(buf: *[20]u8, n: anytype) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{n}) catch unreachable;
+}
+
+/// Format a float argument into `buf`, in scientific notation so any value
+/// fits. Redis parses it like any other number.
+pub fn formatFloat(buf: *[32]u8, x: f64) []const u8 {
+    return std.fmt.bufPrint(buf, "{e}", .{x}) catch unreachable;
 }
 
 /// Format the timeout of a blocking command, in seconds. Null waits forever,
@@ -152,6 +170,15 @@ pub fn readBulkBuf(reply: *Reply, buf: []u8) Reply.Error!?[]u8 {
     return reply.readStringBuf(buf);
 }
 
+/// A float sent as a bulk string, such as the reply of INCRBYFLOAT. Redis
+/// computes in long double, so a value beyond the f64 range is `Overflow`.
+pub fn readFloat(reply: *Reply) Reply.Error!f64 {
+    const s = try readBulk(reply) orelse return error.UnexpectedType;
+    const x = try std.fmt.parseFloat(f64, s);
+    if (std.math.isInf(x)) return error.Overflow;
+    return x;
+}
+
 /// A key and a value, both borrowed until the next call on `reply`, or null
 /// for nil. BLPOP and BRPOP reply with these.
 pub fn readKeyValue(reply: *Reply) Reply.Error!?KeyValue {
@@ -190,6 +217,24 @@ test "writeCommand" {
     try writeCommand(&writer, &.{ "SET", "k", "" });
     try writeNamedCommand(&writer, "GET", &.{"k"});
     try std.testing.expectEqualStrings("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", writer.buffered());
+}
+
+test "formatFloat" {
+    var buf: [32]u8 = undefined;
+    for ([_]f64{ 1.5, 0.1, -3, 1e-7, -1.2345678901234567e-300, std.math.floatMax(f64), -std.math.floatMax(f64), std.math.floatMin(f64), std.math.floatTrueMin(f64) }) |x| {
+        try std.testing.expectEqual(x, try std.fmt.parseFloat(f64, formatFloat(&buf, x)));
+    }
+    const neg_zero = try std.fmt.parseFloat(f64, formatFloat(&buf, -0.0));
+    try std.testing.expect(neg_zero == 0 and std.math.signbit(neg_zero));
+}
+
+test "readFloat" {
+    var reader: std.Io.Reader = .fixed("$3\r\n1.5\r\n");
+    var reply = Reply.init(&reader);
+    try std.testing.expectEqual(1.5, try readFloat(&reply));
+    var big_reader: std.Io.Reader = .fixed("$5\r\n1e309\r\n");
+    var big = Reply.init(&big_reader);
+    try std.testing.expectError(error.Overflow, readFloat(&big));
 }
 
 test "formatTimeout" {

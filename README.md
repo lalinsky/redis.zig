@@ -101,20 +101,26 @@ slices of the connection's read buffer, so they can be at most
 `read_buffer_size` bytes (4096 by default), including protocol overhead.
 Size it for the largest value you want to borrow, and use the `Alloc` or
 `Buf` variants for anything larger. Each connection has its own buffer.
-Pops remove the element before it's read, so one that can't be read (too
-large, out of memory, a broken connection) is lost. Use `lpopAlloc` and the
-like if elements can be larger than the buffer.
+Pops and `getdel` remove the value before it's read, so one that can't be
+read (too large, out of memory, a broken connection) is lost. Use
+`lpopAlloc`, `getdelAlloc` and the like if values can be larger than the
+buffer.
 
 ### String Commands
 
 - `get(key)`, `getAlloc(allocator, key)`, `getBuf(buf, key)` - Get the value of a key
 - `mget(keys)` - Iterate over the values of keys, null for a missing key
 - `set(key, value, opts)` - Set the string value of a key
-  - Options: `ex` (expire seconds), `nx` (only if not exists), `xx` (only if exists), `get` (return old value)
+  - Options: `ex` (expire seconds), `px` (expire milliseconds), `keepttl` (keep the existing timeout), `nx` (only if not exists), `xx` (only if exists), `get` (return old value)
+- `mset(pairs)`, `msetnx(pairs)` - Set the values of keys (`msetnx` only if none exists), as `redis.KeyValue` pairs
+- `getdel(key)` - Get the value of a key and delete it, also as `getdelAlloc`/`getdelBuf`
+- `append(key, value)` - Append a value to a key
+- `strlen(key)` - Get the length of the value of a key
 - `incr(key)` - Increment the integer value of a key by one
 - `incrBy(key, delta)` - Increment the integer value by amount
 - `decr(key)` - Decrement the integer value of a key by one
 - `decrBy(key, delta)` - Decrement the integer value by amount
+- `incrByFloat(key, delta)` - Increment the float value of a key
 
 ### Key Commands
 
@@ -135,7 +141,9 @@ like if elements can be larger than the buffer.
 - `hdel(key, fields)` - Delete one or more hash fields
 - `hexists(key, field)` - Determine if a hash field exists
 - `hlen(key)` - Get the number of fields in a hash
+- `hsetnx(key, field, value)` - Set a hash field, only if it doesn't exist
 - `hincrby(key, field, delta)` - Increment the integer value of a hash field
+- `hincrbyfloat(key, field, delta)` - Increment the float value of a hash field
 - `hgetall(key)` - Iterate over the fields and values of a hash
 - `hkeys(key)` - Iterate over the field names of a hash
 - `hvals(key)` - Iterate over the values of a hash

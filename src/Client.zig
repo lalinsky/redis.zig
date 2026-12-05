@@ -232,6 +232,40 @@ pub fn mget(self: *Client, keys: []const []const u8) !iterator.NullableStringIte
     return .init(try self.queryPooled("MGET", keys));
 }
 
+pub fn mset(self: *Client, pairs: []const KeyValue) !void {
+    return self.withConnection(Connection.mset, .{pairs});
+}
+
+pub fn msetnx(self: *Client, pairs: []const KeyValue) !bool {
+    return self.withConnection(Connection.msetnx, .{pairs});
+}
+
+pub fn append(self: *Client, key: []const u8, value: []const u8) !i64 {
+    return self.withConnection(Connection.append, .{ key, value });
+}
+
+pub fn strlen(self: *Client, key: []const u8) !i64 {
+    return self.withConnection(Connection.strlen, .{key});
+}
+
+/// See `Connection.getdel`. The result holds a pooled connection until
+/// `deinit`.
+pub fn getdel(self: *Client, key: []const u8) !BorrowedString {
+    return .init(try self.queryPooled("GETDEL", &.{key}));
+}
+
+pub fn getdelAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.getdelAlloc, .{ allocator, key });
+}
+
+pub fn getdelBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.getdelBuf, .{ buf, key });
+}
+
+pub fn incrByFloat(self: *Client, key: []const u8, delta: f64) !f64 {
+    return self.withConnection(Connection.incrByFloat, .{ key, delta });
+}
+
 pub fn del(self: *Client, keys: []const []const u8) !i64 {
     return self.withConnection(Connection.del, .{keys});
 }
@@ -334,6 +368,14 @@ pub fn hlen(self: *Client, key: []const u8) !i64 {
 
 pub fn hincrby(self: *Client, key: []const u8, field: []const u8, delta: i64) !i64 {
     return self.withConnection(Connection.hincrby, .{ key, field, delta });
+}
+
+pub fn hincrbyfloat(self: *Client, key: []const u8, field: []const u8, delta: f64) !f64 {
+    return self.withConnection(Connection.hincrbyfloat, .{ key, field, delta });
+}
+
+pub fn hsetnx(self: *Client, key: []const u8, field: []const u8, value: []const u8) !bool {
+    return self.withConnection(Connection.hsetnx, .{ key, field, value });
 }
 
 /// See `Connection.hgetall`. The iterator holds a pooled connection until
