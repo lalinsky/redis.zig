@@ -114,6 +114,34 @@ pub fn get(self: *Pipeline, key: []const u8) !void {
     try self.queue(&.{ "GET", key }, .bulk_string);
 }
 
+pub fn mset(self: *Pipeline, pairs: []const Connection.KeyValue) !void {
+    var args_buf: [1 + 2 * Connection.max_keys][]const u8 = undefined;
+    try self.queue(try protocol.pairArgs(&args_buf, "MSET", pairs), .simple_string);
+}
+
+pub fn msetnx(self: *Pipeline, pairs: []const Connection.KeyValue) !void {
+    var args_buf: [1 + 2 * Connection.max_keys][]const u8 = undefined;
+    try self.queue(try protocol.pairArgs(&args_buf, "MSETNX", pairs), .integer);
+}
+
+pub fn append(self: *Pipeline, key: []const u8, value: []const u8) !void {
+    try self.queue(&.{ "APPEND", key, value }, .integer);
+}
+
+pub fn strlen(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "STRLEN", key }, .integer);
+}
+
+pub fn getdel(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "GETDEL", key }, .bulk_string);
+}
+
+/// The new value is returned as a string, `Result.bulk_string`.
+pub fn incrByFloat(self: *Pipeline, key: []const u8, delta: f64) !void {
+    var delta_buf: [32]u8 = undefined;
+    try self.queue(&.{ "INCRBYFLOAT", key, protocol.formatFloat(&delta_buf, delta) }, .bulk_string);
+}
+
 pub fn del(self: *Pipeline, keys: []const []const u8) !void {
     if (keys.len > Connection.max_keys) return error.TooManyKeys;
     var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
@@ -231,6 +259,16 @@ pub fn hexists(self: *Pipeline, key: []const u8, field: []const u8) !void {
 
 pub fn hlen(self: *Pipeline, key: []const u8) !void {
     try self.queue(&.{ "HLEN", key }, .integer);
+}
+
+/// The new value is returned as a string, `Result.bulk_string`.
+pub fn hincrbyfloat(self: *Pipeline, key: []const u8, field: []const u8, delta: f64) !void {
+    var delta_buf: [32]u8 = undefined;
+    try self.queue(&.{ "HINCRBYFLOAT", key, field, protocol.formatFloat(&delta_buf, delta) }, .bulk_string);
+}
+
+pub fn hsetnx(self: *Pipeline, key: []const u8, field: []const u8, value: []const u8) !void {
+    try self.queue(&.{ "HSETNX", key, field, value }, .integer);
 }
 
 pub fn hincrby(self: *Pipeline, key: []const u8, field: []const u8, delta: i64) !void {
@@ -540,6 +578,37 @@ test "pipeline key and set commands" {
     try std.testing.expectEqual(1, results[9].integer);
     try std.testing.expectEqualStrings("x", results[10].bulk_string.?);
     try std.testing.expectEqual(1, results[11].integer);
+}
+
+test "pipeline string commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{ "pipe_str_a", "pipe_str_b", "pipe_str_hash", "pipe_str_float" });
+
+    var pipe = Pipeline.init(&conn, null);
+    try pipe.mset(&.{ .{ .key = "pipe_str_a", .value = "ab" }, .{ .key = "pipe_str_b", .value = "c" } });
+    try pipe.msetnx(&.{.{ .key = "pipe_str_a", .value = "x" }});
+    try pipe.append("pipe_str_a", "c");
+    try pipe.strlen("pipe_str_a");
+    try pipe.getdel("pipe_str_b");
+    try pipe.incrByFloat("pipe_str_float", 0.5);
+    try pipe.hsetnx("pipe_str_hash", "f", "1");
+    try pipe.hincrbyfloat("pipe_str_hash", "f", 0.5);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const results = try pipe.exec(arena.allocator());
+
+    try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
+    try std.testing.expectEqual(0, results[1].integer);
+    try std.testing.expectEqual(3, results[2].integer);
+    try std.testing.expectEqual(3, results[3].integer);
+    try std.testing.expectEqualStrings("c", results[4].bulk_string.?);
+    try std.testing.expect(results[5].bulk_string != null);
+    try std.testing.expectEqual(1, results[6].integer);
+    try std.testing.expectEqualStrings("1.5", results[7].bulk_string.?);
+    _ = try conn.del(&.{"pipe_str_float"});
 }
 
 test "pipeline error handling" {

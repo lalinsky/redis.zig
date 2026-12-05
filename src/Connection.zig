@@ -204,44 +204,43 @@ pub fn set(self: *Connection, key: []const u8, value: []const u8, opts: SetOpts)
     try self.command(cmd.args[0..cmd.len], protocol.readOkOrNil, .{});
 }
 
+/// Options of SET. They are sent as given, so a combination Redis doesn't
+/// allow, such as `ex` with `px` or `nx` with `xx`, fails with `RedisError`.
 pub const SetOpts = struct {
     ex: ?u32 = null, // expire seconds
+    px: ?u64 = null, // expire milliseconds
+    keepttl: bool = false, // keep the key's existing timeout
     nx: bool = false, // only set if not exists
     xx: bool = false, // only set if exists
     get: bool = false, // return old value
 
-    pub const SetArgs = struct { args: [8][]const u8 = undefined, len: usize = 0 };
+    pub const SetArgs = struct {
+        args: [11][]const u8 = undefined,
+        len: usize = 0,
 
-    pub fn buildArgs(opts: SetOpts, key: []const u8, value: []const u8, ex_buf: *[32]u8) SetArgs {
+        fn add(self: *SetArgs, arg: []const u8) void {
+            self.args[self.len] = arg;
+            self.len += 1;
+        }
+    };
+
+    pub fn buildArgs(opts: SetOpts, key: []const u8, value: []const u8, num_buf: *[32]u8) SetArgs {
         var result: SetArgs = .{};
-        result.args[result.len] = "SET";
-        result.len += 1;
-        result.args[result.len] = key;
-        result.len += 1;
-        result.args[result.len] = value;
-        result.len += 1;
-
+        result.add("SET");
+        result.add(key);
+        result.add(value);
         if (opts.ex) |seconds| {
-            result.args[result.len] = "EX";
-            result.len += 1;
-            const ex_str = std.fmt.bufPrint(ex_buf, "{d}", .{seconds}) catch unreachable;
-            result.args[result.len] = ex_str;
-            result.len += 1;
+            result.add("EX");
+            result.add(std.fmt.bufPrint(num_buf[0..10], "{d}", .{seconds}) catch unreachable);
         }
-
-        if (opts.nx) {
-            result.args[result.len] = "NX";
-            result.len += 1;
-        } else if (opts.xx) {
-            result.args[result.len] = "XX";
-            result.len += 1;
+        if (opts.px) |milliseconds| {
+            result.add("PX");
+            result.add(std.fmt.bufPrint(num_buf[10..30], "{d}", .{milliseconds}) catch unreachable);
         }
-
-        if (opts.get) {
-            result.args[result.len] = "GET";
-            result.len += 1;
-        }
-
+        if (opts.keepttl) result.add("KEEPTTL");
+        if (opts.nx) result.add("NX");
+        if (opts.xx) result.add("XX");
+        if (opts.get) result.add("GET");
         return result;
     }
 };
@@ -252,6 +251,60 @@ pub const SetOpts = struct {
 /// The iterator holds the connection until `deinit`.
 pub fn mget(self: *Connection, keys: []const []const u8) !iterator.NullableStringIterator {
     return .init(try self.query("MGET", keys));
+}
+
+/// MSET key value [key value ...] - Set the values of keys
+pub fn mset(self: *Connection, pairs: []const KeyValue) !void {
+    var args_buf: [1 + 2 * max_keys][]const u8 = undefined;
+    const args = try protocol.pairArgs(&args_buf, "MSET", pairs);
+    try self.command(args, protocol.readOk, .{});
+}
+
+/// MSETNX key value [key value ...] - Set the values of keys, only if none
+/// of them exists. Returns false if any did, and then nothing is set.
+pub fn msetnx(self: *Connection, pairs: []const KeyValue) !bool {
+    var args_buf: [1 + 2 * max_keys][]const u8 = undefined;
+    const args = try protocol.pairArgs(&args_buf, "MSETNX", pairs);
+    return try self.command(args, Reply.readInteger, .{}) == 1;
+}
+
+/// APPEND key value - Append a value to a key, returns the new length
+pub fn append(self: *Connection, key: []const u8, value: []const u8) !i64 {
+    return self.command(&.{ "APPEND", key, value }, Reply.readInteger, .{});
+}
+
+/// STRLEN key - Get the length of the value of a key, 0 if it doesn't exist
+pub fn strlen(self: *Connection, key: []const u8) !i64 {
+    return self.command(&.{ "STRLEN", key }, Reply.readInteger, .{});
+}
+
+/// GETDEL key - Get the value of a key and delete it, borrowed from the
+/// read buffer, null if it doesn't exist
+///
+/// The result holds the connection until `deinit`. The key is deleted
+/// before the value is read, so a value larger than the read buffer
+/// (`ValueTooLarge`) is lost. Use `getdelAlloc` for values that may not fit.
+pub fn getdel(self: *Connection, key: []const u8) !BorrowedString {
+    return .init(try self.query("GETDEL", &.{key}));
+}
+
+/// GETDEL key - Get the value of a key and delete it, copied into memory
+/// from `allocator`. If the allocation fails, the value is lost.
+pub fn getdelAlloc(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.command(&.{ "GETDEL", key }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// GETDEL key - Get the value of a key and delete it, copied into `buf`.
+/// A value that doesn't fit in `buf` is deleted but not returned.
+pub fn getdelBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
+    return self.command(&.{ "GETDEL", key }, protocol.readBulkBuf, .{buf});
+}
+
+/// INCRBYFLOAT key increment - Increment the float value of a key, returns
+/// the new value
+pub fn incrByFloat(self: *Connection, key: []const u8, delta: f64) !f64 {
+    var delta_buf: [32]u8 = undefined;
+    return self.command(&.{ "INCRBYFLOAT", key, protocol.formatFloat(&delta_buf, delta) }, protocol.readFloat, .{});
 }
 
 /// DEL key [key ...] - Delete one or more keys
@@ -428,6 +481,19 @@ pub fn hincrby(self: *Connection, key: []const u8, field: []const u8, delta: i64
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
     return self.command(&.{ "HINCRBY", key, field, delta_str }, Reply.readInteger, .{});
+}
+
+/// HINCRBYFLOAT key field increment - Increment the float value of a hash
+/// field, returns the new value
+pub fn hincrbyfloat(self: *Connection, key: []const u8, field: []const u8, delta: f64) !f64 {
+    var delta_buf: [32]u8 = undefined;
+    return self.command(&.{ "HINCRBYFLOAT", key, field, protocol.formatFloat(&delta_buf, delta) }, protocol.readFloat, .{});
+}
+
+/// HSETNX key field value - Set a hash field, only if it doesn't exist.
+/// Returns false if it did.
+pub fn hsetnx(self: *Connection, key: []const u8, field: []const u8, value: []const u8) !bool {
+    return try self.command(&.{ "HSETNX", key, field, value }, Reply.readInteger, .{}) == 1;
 }
 
 /// HGETALL key - Iterate over the fields and values of a hash
@@ -1373,6 +1439,57 @@ test "sets" {
     const owned = (try conn.spopAlloc(std.testing.allocator, "set_a")).?;
     defer std.testing.allocator.free(owned);
     try std.testing.expectEqual(2, try conn.scard("set_a"));
+}
+
+test "string commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    _ = try conn.del(&.{ "str_a", "str_b", "str_c", "str_float", "str_hash" });
+    try conn.mset(&.{ .{ .key = "str_a", .value = "1" }, .{ .key = "str_b", .value = "2" } });
+    try std.testing.expect(!try conn.msetnx(&.{ .{ .key = "str_b", .value = "x" }, .{ .key = "str_c", .value = "3" } }));
+    try std.testing.expectEqual(0, try conn.exists(&.{"str_c"}));
+    try std.testing.expect(try conn.msetnx(&.{.{ .key = "str_c", .value = "3" }}));
+
+    try std.testing.expectEqual(3, try conn.append("str_a", "23"));
+    try std.testing.expectEqual(3, try conn.strlen("str_a"));
+    try std.testing.expectEqual(0, try conn.strlen("str_missing"));
+
+    {
+        var value = try conn.getdel("str_a");
+        defer value.deinit();
+        try std.testing.expectEqualStrings("123", value.value.?);
+    }
+    try std.testing.expectEqual(0, try conn.exists(&.{"str_a"}));
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("2", (try conn.getdelBuf(&buf, "str_b")).?);
+    try std.testing.expectEqual(null, try conn.getdelAlloc(std.testing.allocator, "str_b"));
+
+    try std.testing.expectEqual(1.5, try conn.incrByFloat("str_float", 1.5));
+    try std.testing.expectApproxEqAbs(1.6, try conn.incrByFloat("str_float", 0.1), 1e-9);
+    try std.testing.expectEqual(1001.6, try conn.incrByFloat("str_float", 1e3));
+    try std.testing.expectError(error.RedisError, conn.incrByFloat("str_c", std.math.inf(f64)));
+    try std.testing.expectError(error.RedisError, conn.incrByFloat("str_c", std.math.nan(f64)));
+
+    try std.testing.expect(try conn.hsetnx("str_hash", "f", "1"));
+    try std.testing.expect(!try conn.hsetnx("str_hash", "f", "2"));
+    try std.testing.expectEqual(3.5, try conn.hincrbyfloat("str_hash", "f", 2.5));
+
+    // SET with PX and KEEPTTL.
+    try conn.set("str_c", "x", .{ .px = 60_000 });
+    try conn.set("str_c", "y", .{ .keepttl = true });
+    try std.testing.expect(try conn.pttl("str_c") > 50_000);
+    try conn.set("str_c", "z", .{});
+    try std.testing.expectEqual(-1, try conn.pttl("str_c"));
+    // Conflicting options are left to Redis to reject.
+    try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .ex = 1, .px = 1000 }));
+    try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .nx = true, .xx = true }));
+    var all_buf: [32]u8 = undefined;
+    const all = (SetOpts{ .ex = std.math.maxInt(u32), .px = std.math.maxInt(u64), .keepttl = true, .nx = true, .xx = true, .get = true }).buildArgs("k", "v", &all_buf);
+    try std.testing.expectEqual(11, all.len);
+    try std.testing.expectEqualStrings("4294967295", all.args[4]);
+    try std.testing.expectEqualStrings("18446744073709551615", all.args[6]);
 }
 
 test "set NX (only if not exists)" {
