@@ -37,52 +37,41 @@ fn protocol(self: *Pipeline) Protocol {
     return self.conn.protocol();
 }
 
-fn appendPending(self: *Pipeline, resp_type: ResponseType) !void {
+/// Write a command to the connection's buffer and record the type of its reply.
+/// The limit is checked first, so a rejected command never reaches the connection.
+fn queue(self: *Pipeline, args: []const []const u8, resp_type: ResponseType) !void {
     if (self.pending_len >= max_commands) return error.TooManyCommands;
+    self.protocol().writeCommandNoFlush(args) catch |err| {
+        // Part of the command may already be in the buffer or sent.
+        self.healthy = false;
+        return switch (err) {
+            error.WriteFailed => self.conn.writer.err orelse error.WriteFailed,
+            else => err,
+        };
+    };
     self.pending_buf[self.pending_len] = resp_type;
     self.pending_len += 1;
 }
 
-fn writeCommand(self: *Pipeline, args: []const []const u8) !void {
+/// Read one reply. A Redis error reply becomes `.redis_error`.
+fn readResponse(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) (Protocol.Error || error{OutOfMemory})!Result {
     const p = self.protocol();
-    return p.writeCommandNoFlush(args) catch |err| switch (err) {
-        error.WriteFailed => return self.conn.writer.err orelse error.WriteFailed,
-        else => return err,
+    const result: (Protocol.Error || error{OutOfMemory})!Result = switch (resp_type) {
+        .simple_string => if (p.readSimpleStringResponse()) .ok else |err| err,
+        .ok_or_nil => if (p.readOkOrNilResponse()) .ok else |err| err,
+        .integer => if (p.readIntegerResponse()) |v| .{ .integer = v } else |err| err,
+        .bulk_string => if (p.readBulkStringResponseAlloc(allocator)) |v| .{ .bulk_string = v } else |err| err,
+    };
+    return result catch |err| switch (err) {
+        error.RedisError => .{ .redis_error = {} },
+        else => |e| e,
     };
 }
 
-fn readResponse(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) !Result {
+/// Read and discard `count` replies.
+fn skipReplies(self: *Pipeline, count: usize) !void {
     const p = self.protocol();
-    switch (resp_type) {
-        .simple_string => {
-            p.readSimpleStringResponse() catch |err| {
-                if (err == error.RedisError) return .{ .redis_error = {} };
-                return mapReadError(self, err);
-            };
-            return .{ .ok = {} };
-        },
-        .integer => {
-            const val = p.readIntegerResponse() catch |err| {
-                if (err == error.RedisError) return .{ .redis_error = {} };
-                return mapReadError(self, err);
-            };
-            return .{ .integer = val };
-        },
-        .bulk_string => {
-            const val = p.readBulkStringResponseAlloc(allocator) catch |err| {
-                if (err == error.RedisError) return .{ .redis_error = {} };
-                return mapReadError(self, err);
-            };
-            return .{ .bulk_string = val };
-        },
-        .ok_or_nil => {
-            p.readOkOrNilResponse() catch |err| {
-                if (err == error.RedisError) return .{ .redis_error = {} };
-                return mapReadError(self, err);
-            };
-            return .{ .ok = {} };
-        },
-    }
+    for (0..count) |_| p.skipValue() catch |err| return self.mapReadError(err);
 }
 
 fn mapReadError(self: *Pipeline, err: anyerror) anyerror {
@@ -98,13 +87,11 @@ fn mapReadError(self: *Pipeline, err: anyerror) anyerror {
 pub fn set(self: *Pipeline, key: []const u8, value: []const u8, opts: Connection.SetOpts) !void {
     var ex_buf: [32]u8 = undefined;
     var cmd = opts.buildArgs(key, value, &ex_buf);
-    try self.writeCommand(cmd.args[0..cmd.len]);
-    try self.appendPending(.ok_or_nil);
+    try self.queue(cmd.args[0..cmd.len], .ok_or_nil);
 }
 
 pub fn get(self: *Pipeline, key: []const u8) !void {
-    try self.writeCommand(&.{ "GET", key });
-    try self.appendPending(.bulk_string);
+    try self.queue(&.{ "GET", key }, .bulk_string);
 }
 
 pub fn del(self: *Pipeline, keys: []const []const u8) !void {
@@ -112,44 +99,37 @@ pub fn del(self: *Pipeline, keys: []const []const u8) !void {
     var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
     args_buf[0] = "DEL";
     @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    try self.writeCommand(args_buf[0 .. 1 + keys.len]);
-    try self.appendPending(.integer);
+    try self.queue(args_buf[0 .. 1 + keys.len], .integer);
 }
 
 pub fn incr(self: *Pipeline, key: []const u8) !void {
-    try self.writeCommand(&.{ "INCR", key });
-    try self.appendPending(.integer);
+    try self.queue(&.{ "INCR", key }, .integer);
 }
 
 pub fn incrBy(self: *Pipeline, key: []const u8, delta: i64) !void {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
-    try self.writeCommand(&.{ "INCRBY", key, delta_str });
-    try self.appendPending(.integer);
+    try self.queue(&.{ "INCRBY", key, delta_str }, .integer);
 }
 
 pub fn decr(self: *Pipeline, key: []const u8) !void {
-    try self.writeCommand(&.{ "DECR", key });
-    try self.appendPending(.integer);
+    try self.queue(&.{ "DECR", key }, .integer);
 }
 
 pub fn decrBy(self: *Pipeline, key: []const u8, delta: i64) !void {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
-    try self.writeCommand(&.{ "DECRBY", key, delta_str });
-    try self.appendPending(.integer);
+    try self.queue(&.{ "DECRBY", key, delta_str }, .integer);
 }
 
 pub fn expire(self: *Pipeline, key: []const u8, seconds: u32) !void {
     var seconds_buf: [32]u8 = undefined;
     const seconds_str = std.fmt.bufPrint(&seconds_buf, "{d}", .{seconds}) catch unreachable;
-    try self.writeCommand(&.{ "EXPIRE", key, seconds_str });
-    try self.appendPending(.integer);
+    try self.queue(&.{ "EXPIRE", key, seconds_str }, .integer);
 }
 
 pub fn ttl(self: *Pipeline, key: []const u8) !void {
-    try self.writeCommand(&.{ "TTL", key });
-    try self.appendPending(.integer);
+    try self.queue(&.{ "TTL", key }, .integer);
 }
 
 pub fn exists(self: *Pipeline, keys: []const []const u8) !void {
@@ -157,25 +137,21 @@ pub fn exists(self: *Pipeline, keys: []const []const u8) !void {
     var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
     args_buf[0] = "EXISTS";
     @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    try self.writeCommand(args_buf[0 .. 1 + keys.len]);
-    try self.appendPending(.integer);
+    try self.queue(args_buf[0 .. 1 + keys.len], .integer);
 }
 
 // --- Hash commands ---
 
 pub fn hget(self: *Pipeline, key: []const u8, field: []const u8) !void {
-    try self.appendPending(.bulk_string);
-    try self.writeCommand(&.{ "HGET", key, field });
+    try self.queue(&.{ "HGET", key, field }, .bulk_string);
 }
 
 pub fn hset(self: *Pipeline, key: []const u8, field: []const u8, value: []const u8) !void {
-    try self.appendPending(.integer);
-    try self.writeCommand(&.{ "HSET", key, field, value });
+    try self.queue(&.{ "HSET", key, field, value }, .integer);
 }
 
 pub fn hmset(self: *Pipeline, key: []const u8, fields: []const Connection.FieldValue) !void {
     if (fields.len > Connection.max_keys) return error.TooManyKeys;
-    try self.appendPending(.integer);
     var args_buf: [2 + Connection.max_keys * 2][]const u8 = undefined;
     args_buf[0] = "HSET";
     args_buf[1] = key;
@@ -183,60 +159,56 @@ pub fn hmset(self: *Pipeline, key: []const u8, fields: []const Connection.FieldV
         args_buf[2 + i * 2] = fv.field;
         args_buf[2 + i * 2 + 1] = fv.value;
     }
-    try self.writeCommand(args_buf[0 .. 2 + fields.len * 2]);
+    try self.queue(args_buf[0 .. 2 + fields.len * 2], .integer);
 }
 
 pub fn hdel(self: *Pipeline, key: []const u8, fields: []const []const u8) !void {
     if (fields.len > Connection.max_keys) return error.TooManyKeys;
-    try self.appendPending(.integer);
     var args_buf: [Connection.max_keys + 2][]const u8 = undefined;
     args_buf[0] = "HDEL";
     args_buf[1] = key;
     @memcpy(args_buf[2 .. 2 + fields.len], fields);
-    try self.writeCommand(args_buf[0 .. 2 + fields.len]);
+    try self.queue(args_buf[0 .. 2 + fields.len], .integer);
 }
 
 pub fn hexists(self: *Pipeline, key: []const u8, field: []const u8) !void {
-    try self.appendPending(.integer);
-    try self.writeCommand(&.{ "HEXISTS", key, field });
+    try self.queue(&.{ "HEXISTS", key, field }, .integer);
 }
 
 pub fn hlen(self: *Pipeline, key: []const u8) !void {
-    try self.appendPending(.integer);
-    try self.writeCommand(&.{ "HLEN", key });
+    try self.queue(&.{ "HLEN", key }, .integer);
 }
 
 pub fn hincrby(self: *Pipeline, key: []const u8, field: []const u8, delta: i64) !void {
-    try self.appendPending(.integer);
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
-    try self.writeCommand(&.{ "HINCRBY", key, field, delta_str });
+    try self.queue(&.{ "HINCRBY", key, field, delta_str }, .integer);
 }
 
 // --- Server commands ---
 
 pub fn ping(self: *Pipeline) !void {
-    try self.writeCommand(&.{"PING"});
-    try self.appendPending(.simple_string);
+    try self.queue(&.{"PING"}, .simple_string);
 }
 
 pub fn flushDB(self: *Pipeline) !void {
-    try self.writeCommand(&.{"FLUSHDB"});
-    try self.appendPending(.simple_string);
+    try self.queue(&.{"FLUSHDB"}, .simple_string);
 }
 
 pub fn dbSize(self: *Pipeline) !void {
-    try self.writeCommand(&.{"DBSIZE"});
-    try self.appendPending(.integer);
+    try self.queue(&.{"DBSIZE"}, .integer);
 }
 
 // --- Execution ---
 
+/// Send all queued commands and read their replies.
+///
+/// If the allocator runs out of memory, the remaining replies are skipped and
+/// `error.OutOfMemory` is returned. The commands were still executed, and the
+/// connection and the pipeline can be used again.
 pub fn exec(self: *Pipeline, arena: *std.heap.ArenaAllocator) ![]Result {
     const alloc = arena.allocator();
     const count = self.pending_len;
-
-    const results = try alloc.alloc(Result, count);
 
     // Flush all buffered commands
     self.protocol().writer.flush() catch |err| switch (err) {
@@ -246,9 +218,25 @@ pub fn exec(self: *Pipeline, arena: *std.heap.ArenaAllocator) ![]Result {
         },
     };
 
+    // Some commands may already have been sent while queueing, so the replies
+    // are read (or skipped) even if there is nowhere to store them.
+    const results = alloc.alloc(Result, count) catch |err| {
+        try self.skipReplies(count);
+        self.pending_len = 0;
+        return err;
+    };
+
     // Read all responses
-    for (self.pending_buf[0..count], results) |resp_type, *result| {
-        result.* = try self.readResponse(resp_type, alloc);
+    for (self.pending_buf[0..count], results, 0..) |resp_type, *result, i| {
+        result.* = self.readResponse(resp_type, alloc) catch |err| switch (err) {
+            // The reply that failed was skipped by the reader.
+            error.OutOfMemory => {
+                try self.skipReplies(count - i - 1);
+                self.pending_len = 0;
+                return err;
+            },
+            else => return self.mapReadError(err),
+        };
     }
 
     self.pending_len = 0;
@@ -358,4 +346,65 @@ test "pipeline error handling" {
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
     try std.testing.expectEqual(.redis_error, std.meta.activeTag(results[1]));
     try std.testing.expectEqualStrings("not_a_number", results[2].bulk_string.?);
+}
+
+test "pipeline rejects a command over the limit without sending it" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    try conn.set("pipe_limit", "value", .{});
+
+    var pipe = Pipeline.init(&conn, null);
+    for (0..max_commands) |_| try pipe.incr("pipe_limit_counter");
+    try std.testing.expectError(error.TooManyCommands, pipe.ping());
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const results = try pipe.exec(&arena);
+    try std.testing.expectEqual(max_commands, results.len);
+
+    // No reply from the rejected command is left on the connection.
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("value", (try conn.get("pipe_limit", &buf)).?);
+}
+
+test "pipeline out of memory skips the remaining replies" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    const value: []const u8 = &@as([200]u8, @splat('x'));
+    try conn.set("pipe_oom", value, .{});
+
+    // Grow the memory available to exec until it succeeds. Every failure
+    // before that must leave the connection and the pipeline usable.
+    var mem: [4096]u8 = undefined;
+    var size: usize = 0;
+    while (true) : (size += 16) {
+        try std.testing.expect(size <= mem.len);
+        var fba: std.heap.FixedBufferAllocator = .init(mem[0..size]);
+        var arena: std.heap.ArenaAllocator = .init(fba.allocator());
+        defer arena.deinit();
+
+        var pipe = Pipeline.init(&conn, null);
+        try pipe.get("pipe_oom");
+        try pipe.incr("pipe_oom_counter");
+        try pipe.get("pipe_oom");
+
+        if (pipe.exec(&arena)) |results| {
+            try std.testing.expectEqualStrings(value, results[0].bulk_string.?);
+            try std.testing.expectEqualStrings(value, results[2].bulk_string.?);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(pipe.healthy);
+            try std.testing.expectEqual(0, pipe.pending_len);
+            try conn.ping();
+        }
+    }
+    // At least one attempt failed. With these sizes, both allocating the
+    // results and reading a value run out of memory at some point.
+    try std.testing.expect(size > 0);
 }
