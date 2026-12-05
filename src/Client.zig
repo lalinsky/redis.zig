@@ -287,8 +287,8 @@ pub fn getdelBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
     return self.withConnection(Connection.getdelBuf, .{ buf, key });
 }
 
-pub fn incrByFloat(self: *Client, key: []const u8, delta: f64) !f64 {
-    return self.withConnection(Connection.incrByFloat, .{ key, delta });
+pub fn incrbyfloat(self: *Client, key: []const u8, delta: f64) !f64 {
+    return self.withConnection(Connection.incrbyfloat, .{ key, delta });
 }
 
 pub fn del(self: *Client, keys: []const []const u8) !i64 {
@@ -299,16 +299,16 @@ pub fn incr(self: *Client, key: []const u8) !i64 {
     return self.withConnection(Connection.incr, .{key});
 }
 
-pub fn incrBy(self: *Client, key: []const u8, delta: i64) !i64 {
-    return self.withConnection(Connection.incrBy, .{ key, delta });
+pub fn incrby(self: *Client, key: []const u8, delta: i64) !i64 {
+    return self.withConnection(Connection.incrby, .{ key, delta });
 }
 
 pub fn decr(self: *Client, key: []const u8) !i64 {
     return self.withConnection(Connection.decr, .{key});
 }
 
-pub fn decrBy(self: *Client, key: []const u8, delta: i64) !i64 {
-    return self.withConnection(Connection.decrBy, .{ key, delta });
+pub fn decrby(self: *Client, key: []const u8, delta: i64) !i64 {
+    return self.withConnection(Connection.decrby, .{ key, delta });
 }
 
 pub fn expire(self: *Client, key: []const u8, seconds: u32) !bool {
@@ -331,8 +331,8 @@ pub fn pexpire(self: *Client, key: []const u8, milliseconds: i64) !bool {
     return self.withConnection(Connection.pexpire, .{ key, milliseconds });
 }
 
-pub fn expireAt(self: *Client, key: []const u8, unix_seconds: i64) !bool {
-    return self.withConnection(Connection.expireAt, .{ key, unix_seconds });
+pub fn expireat(self: *Client, key: []const u8, unix_seconds: i64) !bool {
+    return self.withConnection(Connection.expireat, .{ key, unix_seconds });
 }
 
 pub fn persist(self: *Client, key: []const u8) !bool {
@@ -347,8 +347,8 @@ pub fn rename(self: *Client, key: []const u8, new_key: []const u8) !void {
     return self.withConnection(Connection.rename, .{ key, new_key });
 }
 
-pub fn renameNx(self: *Client, key: []const u8, new_key: []const u8) !bool {
-    return self.withConnection(Connection.renameNx, .{ key, new_key });
+pub fn renamenx(self: *Client, key: []const u8, new_key: []const u8) !bool {
+    return self.withConnection(Connection.renamenx, .{ key, new_key });
 }
 
 pub fn keyType(self: *Client, key: []const u8) !KeyType {
@@ -614,12 +614,12 @@ pub fn ping(self: *Client) !void {
     return self.withConnection(Connection.ping, .{});
 }
 
-pub fn flushDB(self: *Client) !void {
-    return self.withConnection(Connection.flushDB, .{});
+pub fn flushdb(self: *Client) !void {
+    return self.withConnection(Connection.flushdb, .{});
 }
 
-pub fn dbSize(self: *Client) !i64 {
-    return self.withConnection(Connection.dbSize, .{});
+pub fn dbsize(self: *Client) !i64 {
+    return self.withConnection(Connection.dbsize, .{});
 }
 
 // --- Tests ---
@@ -698,10 +698,10 @@ test "Client incr/decr" {
 
     try client.set("client_counter", "100", .none);
 
-    const val1 = try client.incrBy("client_counter", 10);
+    const val1 = try client.incrby("client_counter", 10);
     try std.testing.expectEqual(110, val1);
 
-    const val2 = try client.decrBy("client_counter", 5);
+    const val2 = try client.decrby("client_counter", 5);
     try std.testing.expectEqual(105, val2);
 }
 

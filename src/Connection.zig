@@ -308,7 +308,7 @@ pub fn getdelBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
 
 /// INCRBYFLOAT key increment - Increment the float value of a key, returns
 /// the new value
-pub fn incrByFloat(self: *Connection, key: []const u8, delta: f64) !f64 {
+pub fn incrbyfloat(self: *Connection, key: []const u8, delta: f64) !f64 {
     var delta_buf: [32]u8 = undefined;
     return self.command(&.{ "INCRBYFLOAT", key, protocol.formatFloat(&delta_buf, delta) }, protocol.readFloat, .{});
 }
@@ -339,7 +339,7 @@ pub fn incr(self: *Connection, key: []const u8) !i64 {
 }
 
 /// INCRBY key increment - Increment the integer value of a key by the given amount
-pub fn incrBy(self: *Connection, key: []const u8, delta: i64) !i64 {
+pub fn incrby(self: *Connection, key: []const u8, delta: i64) !i64 {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
     return self.command(&.{ "INCRBY", key, delta_str }, Reply.readInteger, .{});
@@ -351,7 +351,7 @@ pub fn decr(self: *Connection, key: []const u8) !i64 {
 }
 
 /// DECRBY key decrement - Decrement the integer value of a key by the given amount
-pub fn decrBy(self: *Connection, key: []const u8, delta: i64) !i64 {
+pub fn decrby(self: *Connection, key: []const u8, delta: i64) !i64 {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
     return self.command(&.{ "DECRBY", key, delta_str }, Reply.readInteger, .{});
@@ -384,7 +384,7 @@ pub fn pexpire(self: *Connection, key: []const u8, milliseconds: i64) !bool {
 
 /// EXPIREAT key unix-time-seconds - Set the time at which a key expires.
 /// Returns false if the key doesn't exist.
-pub fn expireAt(self: *Connection, key: []const u8, unix_seconds: i64) !bool {
+pub fn expireat(self: *Connection, key: []const u8, unix_seconds: i64) !bool {
     var time_buf: [20]u8 = undefined;
     return try self.command(&.{ "EXPIREAT", key, protocol.formatInt(&time_buf, unix_seconds) }, Reply.readInteger, .{}) == 1;
 }
@@ -408,7 +408,7 @@ pub fn rename(self: *Connection, key: []const u8, new_key: []const u8) !void {
 
 /// RENAMENX key newkey - Rename a key, unless `new_key` exists. Returns
 /// false if it does.
-pub fn renameNx(self: *Connection, key: []const u8, new_key: []const u8) !bool {
+pub fn renamenx(self: *Connection, key: []const u8, new_key: []const u8) !bool {
     return try self.command(&.{ "RENAMENX", key, new_key }, Reply.readInteger, .{}) == 1;
 }
 
@@ -815,12 +815,12 @@ pub fn ping(self: *Connection) !void {
 }
 
 /// FLUSHDB - Remove all keys from the current database
-pub fn flushDB(self: *Connection) !void {
+pub fn flushdb(self: *Connection) !void {
     try self.command(&.{"FLUSHDB"}, protocol.readOk, .{});
 }
 
 /// DBSIZE - Return the number of keys in the current database
-pub fn dbSize(self: *Connection) !i64 {
+pub fn dbsize(self: *Connection) !i64 {
     return self.command(&.{"DBSIZE"}, Reply.readInteger, .{});
 }
 
@@ -1013,10 +1013,10 @@ test "incr/decr" {
 
     try conn.set("counter", "10", .none);
 
-    const val1 = try conn.incrBy("counter", 5);
+    const val1 = try conn.incrby("counter", 5);
     try std.testing.expectEqual(15, val1);
 
-    const val2 = try conn.decrBy("counter", 3);
+    const val2 = try conn.decrby("counter", 3);
     try std.testing.expectEqual(12, val2);
 
     const val3 = try conn.incr("counter");
@@ -1388,13 +1388,13 @@ test "key and expiry commands" {
     try std.testing.expectEqual(-2, try conn.pttl("keys_missing"));
 
     // A time in the past deletes the key.
-    try std.testing.expect(try conn.expireAt("keys_list", 1));
+    try std.testing.expect(try conn.expireat("keys_list", 1));
     try std.testing.expectEqual(.none, try conn.keyType("keys_list"));
 
     try conn.rename("keys_a", "keys_b");
     try std.testing.expectEqual(.none, try conn.keyType("keys_a"));
     try conn.set("keys_a", "2", .none);
-    try std.testing.expect(!try conn.renameNx("keys_a", "keys_b"));
+    try std.testing.expect(!try conn.renamenx("keys_a", "keys_b"));
     try std.testing.expectError(error.RedisError, conn.rename("keys_missing", "keys_b"));
 
     try std.testing.expectEqual(2, try conn.unlink(&.{ "keys_a", "keys_b", "keys_missing" }));
@@ -1472,11 +1472,11 @@ test "string commands" {
     try std.testing.expectEqualStrings("2", (try conn.getdelBuf(&buf, "str_b")).?);
     try std.testing.expectEqual(null, try conn.getdelAlloc(std.testing.allocator, "str_b"));
 
-    try std.testing.expectEqual(1.5, try conn.incrByFloat("str_float", 1.5));
-    try std.testing.expectApproxEqAbs(1.6, try conn.incrByFloat("str_float", 0.1), 1e-9);
-    try std.testing.expectEqual(1001.6, try conn.incrByFloat("str_float", 1e3));
-    try std.testing.expectError(error.RedisError, conn.incrByFloat("str_c", std.math.inf(f64)));
-    try std.testing.expectError(error.RedisError, conn.incrByFloat("str_c", std.math.nan(f64)));
+    try std.testing.expectEqual(1.5, try conn.incrbyfloat("str_float", 1.5));
+    try std.testing.expectApproxEqAbs(1.6, try conn.incrbyfloat("str_float", 0.1), 1e-9);
+    try std.testing.expectEqual(1001.6, try conn.incrbyfloat("str_float", 1e3));
+    try std.testing.expectError(error.RedisError, conn.incrbyfloat("str_c", std.math.inf(f64)));
+    try std.testing.expectError(error.RedisError, conn.incrbyfloat("str_c", std.math.nan(f64)));
 
     try std.testing.expect(try conn.hsetnx("str_hash", "f", "1"));
     try std.testing.expect(!try conn.hsetnx("str_hash", "f", "2"));
