@@ -83,7 +83,7 @@ fn readResult(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) !R
     defer reply.deinit();
     const result: (Reply.Error || error{OutOfMemory})!Result = switch (resp_type) {
         .simple_string => if (protocol.readOk(&reply)) .ok else |err| err,
-        .ok_or_nil => if (protocol.readOkOrNil(&reply)) .ok else |err| err,
+        .ok_or_nil => if (protocol.readOkOrNil(&reply)) |was_set| .{ .integer = @intFromBool(was_set) } else |err| err,
         .integer => if (reply.readInteger()) |v| .{ .integer = v } else |err| err,
         .bulk_string => if (protocol.readBulkAlloc(&reply, allocator)) |v| .{ .bulk_string = v } else |err| err,
     };
@@ -104,10 +104,31 @@ fn skipReplies(self: *Pipeline, count: usize) !void {
 
 // --- Command queueing ---
 
-pub fn set(self: *Pipeline, key: []const u8, value: []const u8, opts: Connection.SetOpts) !void {
-    var ex_buf: [32]u8 = undefined;
-    var cmd = opts.buildArgs(key, value, &ex_buf);
-    try self.queue(cmd.args[0..cmd.len], .ok_or_nil);
+pub fn set(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    try self.queue(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{}), .simple_string);
+}
+
+/// The result is `.integer`, 1 if the value was set and 0 if not, like
+/// `hsetnx`.
+pub fn setnx(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    try self.queue(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"NX"}), .ok_or_nil);
+}
+
+/// The result is `.integer`, 1 if the value was set and 0 if not.
+pub fn setxx(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    try self.queue(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"XX"}), .ok_or_nil);
+}
+
+pub fn setget(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    try self.queue(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"}), .bulk_string);
 }
 
 pub fn get(self: *Pipeline, key: []const u8) !void {
@@ -436,8 +457,8 @@ test "pipeline set + get" {
 
     var pipe = Pipeline.init(&conn, null);
 
-    try pipe.set("pipe_key1", "value1", .{});
-    try pipe.set("pipe_key2", "value2", .{});
+    try pipe.set("pipe_key1", "value1", .none);
+    try pipe.set("pipe_key2", "value2", .none);
     try pipe.get("pipe_key1");
     try pipe.get("pipe_key2");
 
@@ -462,7 +483,7 @@ test "pipeline multiple incr" {
     defer conn.close();
 
     // Set initial value
-    conn.set("pipe_counter", "0", .{}) catch {};
+    conn.set("pipe_counter", "0", .none) catch {};
 
     var pipe = Pipeline.init(&conn, null);
 
@@ -488,7 +509,7 @@ test "pipeline mixed commands" {
 
     var pipe = Pipeline.init(&conn, null);
 
-    try pipe.set("pipe_mix", "100", .{});
+    try pipe.set("pipe_mix", "100", .none);
     try pipe.incr("pipe_mix");
     try pipe.get("pipe_mix");
     try pipe.del(&.{"pipe_mix"});
@@ -546,7 +567,7 @@ test "pipeline key and set commands" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
     _ = try conn.del(&.{ "pipe_keys_a", "pipe_keys_b", "pipe_set" });
-    try conn.set("pipe_keys_a", "1", .{});
+    try conn.set("pipe_keys_a", "1", .none);
 
     var pipe = Pipeline.init(&conn, null);
     try pipe.pexpire("pipe_keys_a", 60_000);
@@ -595,6 +616,9 @@ test "pipeline string commands" {
     try pipe.incrByFloat("pipe_str_float", 0.5);
     try pipe.hsetnx("pipe_str_hash", "f", "1");
     try pipe.hincrbyfloat("pipe_str_hash", "f", 0.5);
+    try pipe.setnx("pipe_str_a", "x", .none);
+    try pipe.setxx("pipe_str_a", "abcd", .{ .in = .fromSeconds(60) });
+    try pipe.setget("pipe_str_a", "e", .keep_ttl);
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -608,6 +632,9 @@ test "pipeline string commands" {
     try std.testing.expect(results[5].bulk_string != null);
     try std.testing.expectEqual(1, results[6].integer);
     try std.testing.expectEqualStrings("1.5", results[7].bulk_string.?);
+    try std.testing.expectEqual(0, results[8].integer);
+    try std.testing.expectEqual(1, results[9].integer);
+    try std.testing.expectEqualStrings("abcd", results[10].bulk_string.?);
     _ = try conn.del(&.{"pipe_str_float"});
 }
 
@@ -619,7 +646,7 @@ test "pipeline error handling" {
     var pipe = Pipeline.init(&conn, null);
 
     // SET a string value, then INCR it (will fail), then GET it (should still work)
-    try pipe.set("pipe_err", "not_a_number", .{});
+    try pipe.set("pipe_err", "not_a_number", .none);
     try pipe.incr("pipe_err");
     try pipe.get("pipe_err");
 
@@ -639,7 +666,7 @@ test "pipeline rejects a command over the limit without sending it" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("pipe_limit", "value", .{});
+    try conn.set("pipe_limit", "value", .none);
 
     var pipe = Pipeline.init(&conn, null);
     for (0..max_commands) |_| try pipe.incr("pipe_limit_counter");
@@ -694,7 +721,7 @@ test "pipeline out of memory skips the remaining replies" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("pipe_oom", "value", .{});
+    try conn.set("pipe_oom", "value", .none);
 
     // Fail each allocation in turn. Every failure must free what was already
     // read and leave the connection and the pipeline usable.

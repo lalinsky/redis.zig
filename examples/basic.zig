@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("Connected to Redis server\n", .{});
 
     // Set
-    try client.set("hello", "world", .{});
+    try client.set("hello", "world", .none);
     std.debug.print("SET hello = world\n", .{});
 
     // Values are allocated from the allocator you pass in
@@ -29,8 +29,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Set with TTL
-    try client.set("test", "value123", .{ .ex = 60 });
-    std.debug.print("SET test = value123 (ex=60)\n", .{});
+    try client.set("test", "value123", .{ .in = .fromSeconds(60) });
+    std.debug.print("SET test = value123 (expires in 60s)\n", .{});
 
     if (try client.getAlloc(arena.allocator(), "test")) |value| {
         const ttl = try client.ttl("test");
@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Counters
-    try client.set("counter", "0", .{});
+    try client.set("counter", "0", .none);
     _ = try client.incrBy("counter", 5);
     // Small values can also be read into a stack buffer
     var buf: [32]u8 = undefined;

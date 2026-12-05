@@ -15,6 +15,7 @@ pub const max_keys = 64;
 pub const FieldValue = protocol.FieldValue;
 pub const KeyValue = protocol.KeyValue;
 pub const KeyType = protocol.KeyType;
+pub const Expiry = protocol.Expiry;
 
 node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
@@ -197,53 +198,58 @@ pub fn getBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
     return self.command(&.{ "GET", key }, protocol.readBulkBuf, .{buf});
 }
 
-/// SET key value [EX seconds] - Set the string value of a key
-pub fn set(self: *Connection, key: []const u8, value: []const u8, opts: SetOpts) !void {
-    var ex_buf: [32]u8 = undefined;
-    var cmd = opts.buildArgs(key, value, &ex_buf);
-    try self.command(cmd.args[0..cmd.len], protocol.readOkOrNil, .{});
+/// SET key value - Set the string value of a key
+pub fn set(self: *Connection, key: []const u8, value: []const u8, expiry: Expiry) !void {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    try self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{}), protocol.readOk, .{});
 }
 
-/// Options of SET. They are sent as given, so a combination Redis doesn't
-/// allow, such as `ex` with `px` or `nx` with `xx`, fails with `RedisError`.
-pub const SetOpts = struct {
-    ex: ?u32 = null, // expire seconds
-    px: ?u64 = null, // expire milliseconds
-    keepttl: bool = false, // keep the key's existing timeout
-    nx: bool = false, // only set if not exists
-    xx: bool = false, // only set if exists
-    get: bool = false, // return old value
+/// SET key value NX - Set the value of a key, only if it doesn't exist.
+/// Returns false if it does, and then nothing is set.
+pub fn setnx(self: *Connection, key: []const u8, value: []const u8, expiry: Expiry) !bool {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    return self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"NX"}), protocol.readOkOrNil, .{});
+}
 
-    pub const SetArgs = struct {
-        args: [11][]const u8 = undefined,
-        len: usize = 0,
+/// SET key value XX - Set the value of a key, only if it exists. Returns
+/// false if it doesn't, and then nothing is set.
+pub fn setxx(self: *Connection, key: []const u8, value: []const u8, expiry: Expiry) !bool {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    return self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"XX"}), protocol.readOkOrNil, .{});
+}
 
-        fn add(self: *SetArgs, arg: []const u8) void {
-            self.args[self.len] = arg;
-            self.len += 1;
-        }
-    };
+/// SET key value GET - Set the value of a key and return the old value,
+/// borrowed from the read buffer, null if the key didn't exist
+///
+/// The result holds the connection until `deinit`. The old value is
+/// replaced before it's read, so one larger than the read buffer
+/// (`ValueTooLarge`) is lost. Use `setgetAlloc` for values that may not fit.
+pub fn setget(self: *Connection, key: []const u8, value: []const u8, expiry: Expiry) !BorrowedString {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    const args = protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"});
+    return .init(try self.query("SET", args[1..]));
+}
 
-    pub fn buildArgs(opts: SetOpts, key: []const u8, value: []const u8, num_buf: *[32]u8) SetArgs {
-        var result: SetArgs = .{};
-        result.add("SET");
-        result.add(key);
-        result.add(value);
-        if (opts.ex) |seconds| {
-            result.add("EX");
-            result.add(std.fmt.bufPrint(num_buf[0..10], "{d}", .{seconds}) catch unreachable);
-        }
-        if (opts.px) |milliseconds| {
-            result.add("PX");
-            result.add(std.fmt.bufPrint(num_buf[10..30], "{d}", .{milliseconds}) catch unreachable);
-        }
-        if (opts.keepttl) result.add("KEEPTTL");
-        if (opts.nx) result.add("NX");
-        if (opts.xx) result.add("XX");
-        if (opts.get) result.add("GET");
-        return result;
-    }
-};
+/// SET key value GET - Set the value of a key and return the old value,
+/// copied into memory from `allocator`. If the allocation fails, the old
+/// value is lost.
+pub fn setgetAlloc(self: *Connection, allocator: Allocator, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    return self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"}), protocol.readBulkAlloc, .{allocator});
+}
+
+/// SET key value GET - Set the value of a key and return the old value,
+/// copied into `buf`. An old value that doesn't fit in `buf` is lost.
+pub fn setgetBuf(self: *Connection, buf: []u8, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
+    var args_buf: [7][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    return self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"}), protocol.readBulkBuf, .{buf});
+}
 
 /// MGET key [key ...] - Iterate over the values of keys, null for a
 /// missing key
@@ -827,7 +833,7 @@ test "simple get/set" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("test_key", "test_value", .{});
+    try conn.set("test_key", "test_value", .none);
 
     const value = try conn.getAlloc(std.testing.allocator, "test_key");
     defer if (value) |v| std.testing.allocator.free(v);
@@ -841,7 +847,7 @@ test "get borrows the value" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{ .read_buffer_size = 64 });
     defer conn.close();
 
-    try conn.set("borrowed_key", "borrowed", .{});
+    try conn.set("borrowed_key", "borrowed", .none);
     _ = try conn.del(&.{"borrowed_missing"});
     {
         var value = try conn.get("borrowed_key");
@@ -856,7 +862,7 @@ test "get borrows the value" {
 
     // A value longer than the read buffer is skipped.
     const big: []const u8 = &@as([100]u8, @splat('x'));
-    try conn.set("borrowed_big", big, .{});
+    try conn.set("borrowed_big", big, .none);
     try std.testing.expectError(error.ValueTooLarge, conn.get("borrowed_big"));
     const owned = (try conn.getAlloc(std.testing.allocator, "borrowed_big")).?;
     defer std.testing.allocator.free(owned);
@@ -879,7 +885,7 @@ test "getBuf" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("getbuf_key", "0123456789", .{});
+    try conn.set("getbuf_key", "0123456789", .none);
 
     var buf: [10]u8 = undefined;
     try std.testing.expectEqualStrings("0123456789", (try conn.getBuf(&buf, "getbuf_key")).?);
@@ -895,8 +901,8 @@ test "query" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("query_a", "1", .{});
-    try conn.set("query_b", "two", .{});
+    try conn.set("query_a", "1", .none);
+    try conn.set("query_b", "two", .none);
 
     {
         var reply = try conn.query("MGET", &.{ "query_a", "query_missing", "query_b" });
@@ -974,7 +980,7 @@ test "set with expiration" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("ttl_key", "ttl_value", .{ .ex = 60 });
+    try conn.set("ttl_key", "ttl_value", .{ .in = .fromSeconds(60) });
 
     var buf: [1024]u8 = undefined;
     const value = try conn.getBuf(&buf, "ttl_key");
@@ -991,7 +997,7 @@ test "del" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("delete_key", "to_be_deleted", .{});
+    try conn.set("delete_key", "to_be_deleted", .none);
     const deleted = try conn.del(&.{"delete_key"});
     try std.testing.expectEqual(1, deleted);
 
@@ -1005,7 +1011,7 @@ test "incr/decr" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("counter", "10", .{});
+    try conn.set("counter", "10", .none);
 
     const val1 = try conn.incrBy("counter", 5);
     try std.testing.expectEqual(15, val1);
@@ -1025,8 +1031,8 @@ test "exists" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("exists_key1", "value1", .{});
-    try conn.set("exists_key2", "value2", .{});
+    try conn.set("exists_key1", "value1", .none);
+    try conn.set("exists_key2", "value2", .none);
 
     const count = try conn.exists(&.{ "exists_key1", "exists_key2", "nonexistent" });
     try std.testing.expectEqual(2, count);
@@ -1045,7 +1051,7 @@ test "expire and ttl" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("expire_test", "value", .{});
+    try conn.set("expire_test", "value", .none);
 
     const was_set = try conn.expire("expire_test", 100);
     try std.testing.expect(was_set);
@@ -1243,9 +1249,9 @@ test "mget" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("mget_a", "1", .{});
+    try conn.set("mget_a", "1", .none);
     _ = try conn.del(&.{"mget_missing"});
-    try conn.set("mget_b", "22", .{});
+    try conn.set("mget_b", "22", .none);
 
     {
         var it = try conn.mget(&.{ "mget_a", "mget_missing", "mget_b" });
@@ -1365,7 +1371,7 @@ test "key and expiry commands" {
     defer conn.close();
 
     _ = try conn.del(&.{ "keys_a", "keys_b", "keys_list", "keys_missing" });
-    try conn.set("keys_a", "1", .{});
+    try conn.set("keys_a", "1", .none);
 
     try std.testing.expectEqual(.string, try conn.keyType("keys_a"));
     try std.testing.expectEqual(.none, try conn.keyType("keys_missing"));
@@ -1387,7 +1393,7 @@ test "key and expiry commands" {
 
     try conn.rename("keys_a", "keys_b");
     try std.testing.expectEqual(.none, try conn.keyType("keys_a"));
-    try conn.set("keys_a", "2", .{});
+    try conn.set("keys_a", "2", .none);
     try std.testing.expect(!try conn.renameNx("keys_a", "keys_b"));
     try std.testing.expectError(error.RedisError, conn.rename("keys_missing", "keys_b"));
 
@@ -1476,42 +1482,49 @@ test "string commands" {
     try std.testing.expect(!try conn.hsetnx("str_hash", "f", "2"));
     try std.testing.expectEqual(3.5, try conn.hincrbyfloat("str_hash", "f", 2.5));
 
-    // SET with PX and KEEPTTL.
-    try conn.set("str_c", "x", .{ .px = 60_000 });
-    try conn.set("str_c", "y", .{ .keepttl = true });
+    // SET with an expiry.
+    try conn.set("str_c", "x", .{ .in = .fromMilliseconds(60_500) });
+    try std.testing.expect(try conn.pttl("str_c") > 60_000);
+    try conn.set("str_c", "y", .keep_ttl);
     try std.testing.expect(try conn.pttl("str_c") > 50_000);
-    try conn.set("str_c", "z", .{});
+    try conn.set("str_c", "z", .none);
     try std.testing.expectEqual(-1, try conn.pttl("str_c"));
-    // Conflicting options are left to Redis to reject.
-    try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .ex = 1, .px = 1000 }));
-    try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .nx = true, .xx = true }));
-    var all_buf: [32]u8 = undefined;
-    const all = (SetOpts{ .ex = std.math.maxInt(u32), .px = std.math.maxInt(u64), .keepttl = true, .nx = true, .xx = true, .get = true }).buildArgs("k", "v", &all_buf);
-    try std.testing.expectEqual(11, all.len);
-    try std.testing.expectEqualStrings("4294967295", all.args[4]);
-    try std.testing.expectEqualStrings("18446744073709551615", all.args[6]);
+    const now = std.Io.Timestamp.now(std.testing.io, .real);
+    try conn.set("str_c", "z", .{ .at = now.addDuration(.fromSeconds(60)) });
+    const ttl_ms = try conn.pttl("str_c");
+    // The deadline is rounded up to milliseconds, so it can be 1 ms over.
+    try std.testing.expect(ttl_ms > 50_000 and ttl_ms <= 60_001);
+    try conn.set("str_c", "z", .{ .at = now.subDuration(.fromSeconds(1)) });
+    try std.testing.expectEqual(0, try conn.exists(&.{"str_c"}));
+    try conn.set("str_c", "z", .{ .at = .zero });
+    try std.testing.expectEqual(0, try conn.exists(&.{"str_c"}));
+    try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .in = .zero }));
 }
 
-test "set NX (only if not exists)" {
+test "setnx, setxx and setget" {
     var conn: Connection = undefined;
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
+    _ = try conn.del(&.{"cond_key"});
 
-    // Delete first to ensure clean state
-    _ = try conn.del(&.{"nx_test_key"});
+    try std.testing.expect(!try conn.setxx("cond_key", "a", .none));
+    try std.testing.expectEqual(0, try conn.exists(&.{"cond_key"}));
+    try std.testing.expect(try conn.setnx("cond_key", "a", .{ .in = .fromSeconds(60) }));
+    try std.testing.expect(!try conn.setnx("cond_key", "b", .none));
+    try std.testing.expect(try conn.setxx("cond_key", "c", .keep_ttl));
+    try std.testing.expect(try conn.ttl("cond_key") > 50);
 
-    // First set with NX should succeed
-    try conn.set("nx_test_key", "first", .{ .nx = true });
+    {
+        var old = try conn.setget("cond_key", "d", .none);
+        defer old.deinit();
+        try std.testing.expectEqualStrings("c", old.value.?);
+    }
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("d", (try conn.setgetBuf(&buf, "cond_key", "e", .none)).?);
+    const owned = (try conn.setgetAlloc(std.testing.allocator, "cond_key", "f", .none)).?;
+    defer std.testing.allocator.free(owned);
+    try std.testing.expectEqualStrings("e", owned);
 
-    var buf: [1024]u8 = undefined;
-    const value = try conn.getBuf(&buf, "nx_test_key");
-    try std.testing.expectEqualStrings("first", value.?);
-
-    // Second set with NX should fail silently (Redis returns nil, but we don't check)
-    // This is different from memcached - Redis SET NX doesn't error
-    try conn.set("nx_test_key", "second", .{ .nx = true });
-
-    // Value should still be "first"
-    const value2 = try conn.getBuf(&buf, "nx_test_key");
-    try std.testing.expectEqualStrings("first", value2.?);
+    _ = try conn.del(&.{"cond_key"});
+    try std.testing.expectEqual(null, try conn.setgetBuf(&buf, "cond_key", "g", .none));
 }
