@@ -4,13 +4,16 @@ const protocol = @import("protocol.zig");
 const Pipeline = @import("Pipeline.zig");
 const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
-const BorrowedString = @import("BorrowedString.zig");
+const borrowed = @import("borrowed.zig");
+const BorrowedString = borrowed.BorrowedString;
+const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 
 const Connection = @This();
 
 pub const max_keys = 64;
 
 pub const FieldValue = protocol.FieldValue;
+pub const KeyValue = protocol.KeyValue;
 
 node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
@@ -407,6 +410,201 @@ pub fn hmget(self: *Connection, key: []const u8, fields: []const []const u8) !it
     args_buf[0] = key;
     @memcpy(args_buf[1 .. 1 + fields.len], fields);
     return .init(try self.query("HMGET", args_buf[0 .. 1 + fields.len]));
+}
+
+// --- List commands ---
+
+/// LPUSH key element [element ...] - Prepend elements to a list, returns its
+/// new length
+pub fn lpush(self: *Connection, key: []const u8, elements: []const []const u8) !i64 {
+    return self.push("LPUSH", key, elements);
+}
+
+/// RPUSH key element [element ...] - Append elements to a list, returns its
+/// new length
+pub fn rpush(self: *Connection, key: []const u8, elements: []const []const u8) !i64 {
+    return self.push("RPUSH", key, elements);
+}
+
+fn push(self: *Connection, name: []const u8, key: []const u8, elements: []const []const u8) !i64 {
+    if (elements.len > max_keys) return error.TooManyKeys;
+    var args_buf: [max_keys + 2][]const u8 = undefined;
+    args_buf[0] = name;
+    args_buf[1] = key;
+    @memcpy(args_buf[2 .. 2 + elements.len], elements);
+    return self.command(args_buf[0 .. 2 + elements.len], Reply.readInteger, .{});
+}
+
+/// LPOP key - Remove and return the first element of a list, borrowed from
+/// the read buffer, null if the list is empty
+///
+/// The result holds the connection until `deinit`. Pops remove the element
+/// before it's read, so an element that can't be read is lost: with
+/// `error.ValueTooLarge` here, `error.OutOfMemory` in `lpopAlloc`, or a
+/// broken connection. Use `lpopAlloc` if elements can be larger than the
+/// read buffer.
+pub fn lpop(self: *Connection, key: []const u8) !BorrowedString {
+    return .init(try self.query("LPOP", &.{key}));
+}
+
+/// LPOP key - Remove and return the first element of a list, copied into
+/// memory from `allocator`
+pub fn lpopAlloc(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.command(&.{ "LPOP", key }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// LPOP key - Remove and return the first element of a list, copied into
+/// `buf`
+///
+/// An element that doesn't fit is removed from the list but not returned:
+/// `error.ValueTooLarge`.
+pub fn lpopBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
+    return self.command(&.{ "LPOP", key }, protocol.readBulkBuf, .{buf});
+}
+
+/// RPOP key - Remove and return the last element of a list, borrowed from
+/// the read buffer; see `lpop`
+pub fn rpop(self: *Connection, key: []const u8) !BorrowedString {
+    return .init(try self.query("RPOP", &.{key}));
+}
+
+/// RPOP key - Remove and return the last element of a list, copied into
+/// memory from `allocator`
+pub fn rpopAlloc(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.command(&.{ "RPOP", key }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// RPOP key - Remove and return the last element of a list, copied into
+/// `buf`; see `lpopBuf`
+pub fn rpopBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
+    return self.command(&.{ "RPOP", key }, protocol.readBulkBuf, .{buf});
+}
+
+/// LPOP key count - Remove and iterate over up to `count` elements from the
+/// start of a list
+///
+/// The iterator holds the connection until `deinit`. The elements are
+/// removed even if they aren't read.
+pub fn lpopCount(self: *Connection, key: []const u8, count: usize) !iterator.StringIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.query("LPOP", &.{ key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// RPOP key count - Remove and iterate over up to `count` elements from the
+/// end of a list; see `lpopCount`
+pub fn rpopCount(self: *Connection, key: []const u8, count: usize) !iterator.StringIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.query("RPOP", &.{ key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// BLPOP key [key ...] timeout - Remove and return the first element of the
+/// first non-empty list, waiting up to `timeout`, or forever if it's null
+///
+/// Returns the list's key and the element, borrowed from the read buffer,
+/// or null on timeout. A zero timeout waits 1 ms, the shortest Redis allows.
+/// The result holds the connection until `deinit`. A `read_timeout` on the
+/// connection has to be longer than `timeout`.
+///
+/// The key and the element together, with their headers, have to fit in
+/// the read buffer. As with `lpop`, one that doesn't is lost; use
+/// `blpopAlloc` if they can be larger.
+pub fn blpop(self: *Connection, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
+    return self.blockingPop("BLPOP", keys, timeout);
+}
+
+/// BRPOP key [key ...] timeout - Remove and return the last element of the
+/// first non-empty list; see `blpop`
+pub fn brpop(self: *Connection, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
+    return self.blockingPop("BRPOP", keys, timeout);
+}
+
+fn blockingPop(self: *Connection, name: []const u8, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
+    if (keys.len > max_keys) return error.TooManyKeys;
+    var args_buf: [max_keys + 1][]const u8 = undefined;
+    var timeout_buf: [32]u8 = undefined;
+    @memcpy(args_buf[0..keys.len], keys);
+    args_buf[keys.len] = protocol.formatTimeout(&timeout_buf, timeout);
+    return .init(try self.query(name, args_buf[0 .. keys.len + 1]));
+}
+
+/// BLPOP key [key ...] timeout - Like `blpop`, but the key and the element
+/// are copied into memory from `allocator`
+pub fn blpopAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.blockingPopAlloc("BLPOP", allocator, keys, timeout);
+}
+
+/// BRPOP key [key ...] timeout - Like `brpop`, but the key and the element
+/// are copied into memory from `allocator`
+pub fn brpopAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.blockingPopAlloc("BRPOP", allocator, keys, timeout);
+}
+
+fn blockingPopAlloc(self: *Connection, name: []const u8, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    if (keys.len > max_keys) return error.TooManyKeys;
+    var args_buf: [max_keys + 2][]const u8 = undefined;
+    var timeout_buf: [32]u8 = undefined;
+    args_buf[0] = name;
+    @memcpy(args_buf[1 .. 1 + keys.len], keys);
+    args_buf[1 + keys.len] = protocol.formatTimeout(&timeout_buf, timeout);
+    return self.command(args_buf[0 .. keys.len + 2], protocol.readKeyValueAlloc, .{allocator});
+}
+
+/// LLEN key - Get the length of a list
+pub fn llen(self: *Connection, key: []const u8) !i64 {
+    return self.command(&.{ "LLEN", key }, Reply.readInteger, .{});
+}
+
+/// LRANGE key start stop - Iterate over a range of elements of a list.
+/// Negative indexes count from the end, and `stop` is inclusive.
+///
+/// The iterator holds the connection until `deinit`.
+pub fn lrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.query("LRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+}
+
+/// LINDEX key index - Get an element of a list by its index, borrowed from
+/// the read buffer, null if out of range
+///
+/// The result holds the connection until `deinit`.
+pub fn lindex(self: *Connection, key: []const u8, index: i64) !BorrowedString {
+    var index_buf: [20]u8 = undefined;
+    return .init(try self.query("LINDEX", &.{ key, protocol.formatInt(&index_buf, index) }));
+}
+
+/// LINDEX key index - Get an element of a list, copied into memory from
+/// `allocator`
+pub fn lindexAlloc(self: *Connection, allocator: Allocator, key: []const u8, index: i64) !?[]u8 {
+    var index_buf: [20]u8 = undefined;
+    return self.command(&.{ "LINDEX", key, protocol.formatInt(&index_buf, index) }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// LINDEX key index - Get an element of a list, copied into `buf`
+pub fn lindexBuf(self: *Connection, buf: []u8, key: []const u8, index: i64) !?[]u8 {
+    var index_buf: [20]u8 = undefined;
+    return self.command(&.{ "LINDEX", key, protocol.formatInt(&index_buf, index) }, protocol.readBulkBuf, .{buf});
+}
+
+/// LSET key index element - Set an element of a list by its index
+pub fn lset(self: *Connection, key: []const u8, index: i64, element: []const u8) !void {
+    var index_buf: [20]u8 = undefined;
+    try self.command(&.{ "LSET", key, protocol.formatInt(&index_buf, index), element }, protocol.readOk, .{});
+}
+
+/// LREM key count element - Remove elements equal to `element`: the first
+/// `count` from the start (count > 0), from the end (count < 0), or all
+/// (count = 0). Returns how many were removed.
+pub fn lrem(self: *Connection, key: []const u8, count: i64, element: []const u8) !i64 {
+    var count_buf: [20]u8 = undefined;
+    return self.command(&.{ "LREM", key, protocol.formatInt(&count_buf, count), element }, Reply.readInteger, .{});
+}
+
+/// LTRIM key start stop - Keep only the given range of a list
+pub fn ltrim(self: *Connection, key: []const u8, start: i64, stop: i64) !void {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    try self.command(&.{ "LTRIM", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }, protocol.readOk, .{});
 }
 
 // --- Server commands ---
@@ -868,6 +1066,103 @@ test "mget" {
     defer it.deinit();
     try std.testing.expectEqual(@as(?[]const u8, null), (try it.next()).?);
     try std.testing.expectEqualStrings("22", (try it.next()).?.?);
+}
+
+test "lists" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    _ = try conn.del(&.{"list_cmds"});
+    try std.testing.expectEqual(3, try conn.rpush("list_cmds", &.{ "a", "b", "c" }));
+    try std.testing.expectEqual(4, try conn.lpush("list_cmds", &.{"z"}));
+    try std.testing.expectEqual(4, try conn.llen("list_cmds"));
+
+    {
+        var it = try conn.lrange("list_cmds", 0, -1);
+        defer it.deinit();
+        for ([_][]const u8{ "z", "a", "b", "c" }) |expected| {
+            try std.testing.expectEqualStrings(expected, (try it.next()).?);
+        }
+        try std.testing.expectEqual(null, try it.next());
+    }
+    {
+        var element = try conn.lindex("list_cmds", -1);
+        defer element.deinit();
+        try std.testing.expectEqualStrings("c", element.value.?);
+    }
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(null, try conn.lindexBuf(&buf, "list_cmds", 10));
+
+    try conn.lset("list_cmds", 1, "b");
+    try std.testing.expectEqual(2, try conn.lrem("list_cmds", 0, "b"));
+    try conn.ltrim("list_cmds", 0, 0);
+    try std.testing.expectEqual(1, try conn.llen("list_cmds"));
+    try std.testing.expectError(error.RedisError, conn.lset("list_cmds", 5, "x"));
+
+    {
+        var first = try conn.lpop("list_cmds");
+        defer first.deinit();
+        try std.testing.expectEqualStrings("z", first.value.?);
+    }
+    {
+        var empty = try conn.rpop("list_cmds");
+        defer empty.deinit();
+        try std.testing.expectEqual(null, empty.value);
+    }
+
+    _ = try conn.rpush("list_cmds", &.{ "1", "2", "3" });
+    const last = (try conn.rpopAlloc(std.testing.allocator, "list_cmds")).?;
+    defer std.testing.allocator.free(last);
+    try std.testing.expectEqualStrings("3", last);
+    try std.testing.expectEqualStrings("1", (try conn.lpopBuf(&buf, "list_cmds")).?);
+    {
+        var it = try conn.lpopCount("list_cmds", 5);
+        defer it.deinit();
+        try std.testing.expectEqualStrings("2", (try it.next()).?);
+        try std.testing.expectEqual(null, try it.next());
+    }
+    // A missing list gives no elements.
+    var it = try conn.rpopCount("list_cmds", 5);
+    defer it.deinit();
+    try std.testing.expectEqual(null, try it.next());
+}
+
+test "blpop and brpop" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    _ = try conn.del(&.{ "blpop_a", "blpop_b" });
+    _ = try conn.rpush("blpop_b", &.{ "x", "y" });
+
+    {
+        var popped = try conn.blpop(&.{ "blpop_a", "blpop_b" }, .fromSeconds(1));
+        defer popped.deinit();
+        try std.testing.expectEqualStrings("blpop_b", popped.value.?.key);
+        try std.testing.expectEqualStrings("x", popped.value.?.value);
+    }
+    {
+        const popped = (try conn.brpopAlloc(std.testing.allocator, &.{"blpop_b"}, .fromSeconds(1))).?;
+        defer std.testing.allocator.free(popped.key);
+        defer std.testing.allocator.free(popped.value);
+        try std.testing.expectEqualStrings("y", popped.value);
+    }
+
+    // Times out with nothing to pop.
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    {
+        var popped = try conn.brpop(&.{"blpop_a"}, .fromMilliseconds(100));
+        defer popped.deinit();
+        try std.testing.expectEqual(null, popped.value);
+    }
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds() >= 100);
+
+    // A zero or negative timeout doesn't wait, unlike Redis's 0.
+    const zero_start = std.Io.Clock.awake.now(std.testing.io);
+    try std.testing.expectEqual(null, try conn.blpopAlloc(std.testing.allocator, &.{"blpop_a"}, .zero));
+    try std.testing.expectEqual(null, try conn.blpopAlloc(std.testing.allocator, &.{"blpop_a"}, .fromSeconds(-1)));
+    try std.testing.expect(zero_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds() < 500);
 }
 
 test "set NX (only if not exists)" {

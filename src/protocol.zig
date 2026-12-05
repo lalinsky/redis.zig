@@ -19,6 +19,9 @@ const Reply = @import("Reply.zig");
 
 pub const FieldValue = struct { field: []const u8, value: []const u8 };
 
+/// A key and a value, such as the list and the element popped by BLPOP.
+pub const KeyValue = struct { key: []const u8, value: []const u8 };
+
 pub const Value = union(enum) {
     simple_string: []const u8,
     err: []const u8,
@@ -83,6 +86,23 @@ pub fn writeNamedCommand(writer: *Writer, name: []const u8, args: []const []cons
     for (args) |arg| try writeBulkString(writer, arg);
 }
 
+/// Format an integer argument into `buf`.
+pub fn formatInt(buf: *[20]u8, n: anytype) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}", .{n}) catch unreachable;
+}
+
+/// Format the timeout of a blocking command, in seconds. Null waits forever,
+/// which Redis spells as 0. Any duration, including zero or a negative one,
+/// is rounded up to whole milliseconds, at least one, so it never becomes 0.
+pub fn formatTimeout(buf: *[32]u8, timeout: ?std.Io.Duration) []const u8 {
+    const t = timeout orelse return "0";
+    const ns_per_ms = std.time.ns_per_ms;
+    const ns = @max(t.nanoseconds, 0);
+    const rounded_up = @divFloor(ns, ns_per_ms) + @intFromBool(@mod(ns, ns_per_ms) != 0);
+    const ms: u64 = @intCast(@min(@max(rounded_up, 1), std.math.maxInt(u64)));
+    return std.fmt.bufPrint(buf, "{d}.{d:0>3}", .{ ms / 1000, ms % 1000 }) catch unreachable;
+}
+
 fn writeBulkString(writer: *Writer, value: []const u8) Writer.Error!void {
     try writer.print("${d}\r\n", .{value.len});
     try writer.writeAll(value);
@@ -124,6 +144,23 @@ pub fn readBulkBuf(reply: *Reply, buf: []u8) Reply.Error!?[]u8 {
     return reply.readStringBuf(buf);
 }
 
+/// A key and a value, both borrowed until the next call on `reply`, or null
+/// for nil. BLPOP and BRPOP reply with these.
+pub fn readKeyValue(reply: *Reply) Reply.Error!?KeyValue {
+    const len = try reply.readArray() orelse return null;
+    if (len != 2) return error.UnexpectedType;
+    const key, const value = try reply.readStringPair();
+    return .{ .key = key, .value = value };
+}
+
+/// A key and a value, copied into memory from `allocator`, or null for nil.
+pub fn readKeyValueAlloc(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})!?KeyValue {
+    const len = try reply.readArray() orelse return null;
+    if (len != 2) return error.UnexpectedType;
+    const key, const value = try reply.readStringPairAlloc(allocator);
+    return .{ .key = key, .value = value };
+}
+
 /// A status reply such as +OK. Its text is not needed.
 pub fn readOk(reply: *Reply) Reply.Error!void {
     _ = try reply.readStatus();
@@ -145,6 +182,38 @@ test "writeCommand" {
     try writeCommand(&writer, &.{ "SET", "k", "" });
     try writeNamedCommand(&writer, "GET", &.{"k"});
     try std.testing.expectEqualStrings("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", writer.buffered());
+}
+
+test "formatTimeout" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0", formatTimeout(&buf, null));
+    try std.testing.expectEqualStrings("1.500", formatTimeout(&buf, .fromMilliseconds(1500)));
+    try std.testing.expectEqualStrings("0.050", formatTimeout(&buf, .fromMilliseconds(50)));
+    // Nothing that isn't null may become 0, which would wait forever.
+    try std.testing.expectEqualStrings("0.001", formatTimeout(&buf, .zero));
+    try std.testing.expectEqualStrings("0.001", formatTimeout(&buf, .fromNanoseconds(1)));
+    try std.testing.expectEqualStrings("0.002", formatTimeout(&buf, .fromNanoseconds(1_000_001)));
+    try std.testing.expectEqualStrings("0.001", formatTimeout(&buf, .fromSeconds(-1)));
+    _ = formatTimeout(&buf, .{ .nanoseconds = std.math.maxInt(i96) });
+}
+
+test "readKeyValue" {
+    var reader: std.Io.Reader = .fixed("*2\r\n$4\r\nlist\r\n$1\r\nx\r\n*-1\r\n*1\r\n$1\r\ny\r\n:7\r\n");
+    var reply = Reply.init(&reader);
+    const kv = (try readKeyValue(&reply)).?;
+    try std.testing.expectEqualStrings("list", kv.key);
+    try std.testing.expectEqualStrings("x", kv.value);
+    try reply.finish();
+
+    reply = Reply.init(&reader);
+    try std.testing.expectEqual(null, try readKeyValue(&reply));
+
+    reply = Reply.init(&reader);
+    try std.testing.expectError(error.UnexpectedType, readKeyValue(&reply));
+    try reply.finish();
+
+    reply = Reply.init(&reader);
+    try std.testing.expectEqual(7, try reply.readInteger());
 }
 
 test "a status reply is not a value" {
