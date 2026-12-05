@@ -153,11 +153,45 @@ pub fn ttl(self: *Pipeline, key: []const u8) !void {
 }
 
 pub fn exists(self: *Pipeline, keys: []const []const u8) !void {
+    try self.keysCommand("EXISTS", keys);
+}
+
+pub fn unlink(self: *Pipeline, keys: []const []const u8) !void {
+    try self.keysCommand("UNLINK", keys);
+}
+
+fn keysCommand(self: *Pipeline, name: []const u8, keys: []const []const u8) !void {
     if (keys.len > Connection.max_keys) return error.TooManyKeys;
     var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
-    args_buf[0] = "EXISTS";
+    args_buf[0] = name;
     @memcpy(args_buf[1 .. 1 + keys.len], keys);
     try self.queue(args_buf[0 .. 1 + keys.len], .integer);
+}
+
+pub fn pexpire(self: *Pipeline, key: []const u8, milliseconds: i64) !void {
+    var ms_buf: [20]u8 = undefined;
+    try self.queue(&.{ "PEXPIRE", key, protocol.formatInt(&ms_buf, milliseconds) }, .integer);
+}
+
+pub fn expireAt(self: *Pipeline, key: []const u8, unix_seconds: i64) !void {
+    var time_buf: [20]u8 = undefined;
+    try self.queue(&.{ "EXPIREAT", key, protocol.formatInt(&time_buf, unix_seconds) }, .integer);
+}
+
+pub fn persist(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "PERSIST", key }, .integer);
+}
+
+pub fn pttl(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "PTTL", key }, .integer);
+}
+
+pub fn rename(self: *Pipeline, key: []const u8, new_key: []const u8) !void {
+    try self.queue(&.{ "RENAME", key, new_key }, .simple_string);
+}
+
+pub fn renameNx(self: *Pipeline, key: []const u8, new_key: []const u8) !void {
+    try self.queue(&.{ "RENAMENX", key, new_key }, .integer);
 }
 
 // --- Hash commands ---
@@ -208,20 +242,20 @@ pub fn hincrby(self: *Pipeline, key: []const u8, field: []const u8, delta: i64) 
 // --- List commands ---
 
 pub fn lpush(self: *Pipeline, key: []const u8, elements: []const []const u8) !void {
-    try self.push("LPUSH", key, elements);
+    try self.keyListCommand("LPUSH", key, elements);
 }
 
 pub fn rpush(self: *Pipeline, key: []const u8, elements: []const []const u8) !void {
-    try self.push("RPUSH", key, elements);
+    try self.keyListCommand("RPUSH", key, elements);
 }
 
-fn push(self: *Pipeline, name: []const u8, key: []const u8, elements: []const []const u8) !void {
-    if (elements.len > Connection.max_keys) return error.TooManyKeys;
+fn keyListCommand(self: *Pipeline, name: []const u8, key: []const u8, items: []const []const u8) !void {
+    if (items.len > Connection.max_keys) return error.TooManyKeys;
     var args_buf: [Connection.max_keys + 2][]const u8 = undefined;
     args_buf[0] = name;
     args_buf[1] = key;
-    @memcpy(args_buf[2 .. 2 + elements.len], elements);
-    try self.queue(args_buf[0 .. 2 + elements.len], .integer);
+    @memcpy(args_buf[2 .. 2 + items.len], items);
+    try self.queue(args_buf[0 .. 2 + items.len], .integer);
 }
 
 pub fn lpop(self: *Pipeline, key: []const u8) !void {
@@ -255,6 +289,28 @@ pub fn ltrim(self: *Pipeline, key: []const u8, start: i64, stop: i64) !void {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
     try self.queue(&.{ "LTRIM", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }, .simple_string);
+}
+
+// --- Set commands ---
+
+pub fn sadd(self: *Pipeline, key: []const u8, members: []const []const u8) !void {
+    try self.keyListCommand("SADD", key, members);
+}
+
+pub fn srem(self: *Pipeline, key: []const u8, members: []const []const u8) !void {
+    try self.keyListCommand("SREM", key, members);
+}
+
+pub fn scard(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "SCARD", key }, .integer);
+}
+
+pub fn sismember(self: *Pipeline, key: []const u8, member: []const u8) !void {
+    try self.queue(&.{ "SISMEMBER", key, member }, .integer);
+}
+
+pub fn spop(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "SPOP", key }, .bulk_string);
 }
 
 // --- Server commands ---
@@ -445,6 +501,45 @@ test "pipeline list commands" {
     try std.testing.expectEqualStrings("y", results[7].bulk_string.?);
     try std.testing.expectEqualStrings("b", results[8].bulk_string.?);
     try std.testing.expectEqual(null, results[9].bulk_string);
+}
+
+test "pipeline key and set commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{ "pipe_keys_a", "pipe_keys_b", "pipe_set" });
+    try conn.set("pipe_keys_a", "1", .{});
+
+    var pipe = Pipeline.init(&conn, null);
+    try pipe.pexpire("pipe_keys_a", 60_000);
+    try pipe.persist("pipe_keys_a");
+    try pipe.pttl("pipe_keys_a");
+    try pipe.expireAt("pipe_keys_a", 4_000_000_000);
+    try pipe.rename("pipe_keys_a", "pipe_keys_b");
+    try pipe.renameNx("pipe_keys_b", "pipe_keys_a");
+    try pipe.sadd("pipe_set", &.{ "x", "y" });
+    try pipe.srem("pipe_set", &.{"y"});
+    try pipe.scard("pipe_set");
+    try pipe.sismember("pipe_set", "x");
+    try pipe.spop("pipe_set");
+    try pipe.unlink(&.{ "pipe_keys_a", "pipe_keys_b" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const results = try pipe.exec(arena.allocator());
+
+    try std.testing.expectEqual(1, results[0].integer);
+    try std.testing.expectEqual(1, results[1].integer);
+    try std.testing.expectEqual(-1, results[2].integer);
+    try std.testing.expectEqual(1, results[3].integer);
+    try std.testing.expectEqual(.ok, std.meta.activeTag(results[4]));
+    try std.testing.expectEqual(1, results[5].integer);
+    try std.testing.expectEqual(2, results[6].integer);
+    try std.testing.expectEqual(1, results[7].integer);
+    try std.testing.expectEqual(1, results[8].integer);
+    try std.testing.expectEqual(1, results[9].integer);
+    try std.testing.expectEqualStrings("x", results[10].bulk_string.?);
+    try std.testing.expectEqual(1, results[11].integer);
 }
 
 test "pipeline error handling" {

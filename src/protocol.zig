@@ -19,6 +19,14 @@ const Reply = @import("Reply.zig");
 
 pub const FieldValue = struct { field: []const u8, value: []const u8 };
 
+/// The type of the value stored at a key, as reported by TYPE.
+pub const KeyType = enum { none, string, list, set, zset, hash, stream, other };
+
+/// A TYPE reply. Types this library doesn't know are `.other`.
+pub fn readKeyType(reply: *Reply) Reply.Error!KeyType {
+    return std.meta.stringToEnum(KeyType, try reply.readStatus()) orelse .other;
+}
+
 /// A key and a value, such as the list and the element popped by BLPOP.
 pub const KeyValue = struct { key: []const u8, value: []const u8 };
 
@@ -195,6 +203,14 @@ test "formatTimeout" {
     try std.testing.expectEqualStrings("0.002", formatTimeout(&buf, .fromNanoseconds(1_000_001)));
     try std.testing.expectEqualStrings("0.001", formatTimeout(&buf, .fromSeconds(-1)));
     _ = formatTimeout(&buf, .{ .nanoseconds = std.math.maxInt(i96) });
+}
+
+test "readKeyType" {
+    var reader: std.Io.Reader = .fixed("+zset\r\n+vectorset\r\n");
+    var reply = Reply.init(&reader);
+    try std.testing.expectEqual(.zset, try readKeyType(&reply));
+    reply = Reply.init(&reader);
+    try std.testing.expectEqual(.other, try readKeyType(&reply));
 }
 
 test "readKeyValue" {

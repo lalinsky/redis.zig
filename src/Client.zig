@@ -43,6 +43,7 @@ pub const SetOpts = Connection.SetOpts;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
 pub const KeyValue = Connection.KeyValue;
+pub const KeyType = Connection.KeyType;
 
 pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !Client {
     const host, const port = parseServer(server) orelse return error.InvalidServer;
@@ -263,6 +264,38 @@ pub fn exists(self: *Client, keys: []const []const u8) !i64 {
     return self.withConnection(Connection.exists, .{keys});
 }
 
+pub fn unlink(self: *Client, keys: []const []const u8) !i64 {
+    return self.withConnection(Connection.unlink, .{keys});
+}
+
+pub fn pexpire(self: *Client, key: []const u8, milliseconds: i64) !bool {
+    return self.withConnection(Connection.pexpire, .{ key, milliseconds });
+}
+
+pub fn expireAt(self: *Client, key: []const u8, unix_seconds: i64) !bool {
+    return self.withConnection(Connection.expireAt, .{ key, unix_seconds });
+}
+
+pub fn persist(self: *Client, key: []const u8) !bool {
+    return self.withConnection(Connection.persist, .{key});
+}
+
+pub fn pttl(self: *Client, key: []const u8) !i64 {
+    return self.withConnection(Connection.pttl, .{key});
+}
+
+pub fn rename(self: *Client, key: []const u8, new_key: []const u8) !void {
+    return self.withConnection(Connection.rename, .{ key, new_key });
+}
+
+pub fn renameNx(self: *Client, key: []const u8, new_key: []const u8) !bool {
+    return self.withConnection(Connection.renameNx, .{ key, new_key });
+}
+
+pub fn keyType(self: *Client, key: []const u8) !KeyType {
+    return self.withConnection(Connection.keyType, .{key});
+}
+
 // --- Hash commands ---
 
 /// See `Connection.hget`. The result holds a pooled connection until
@@ -450,6 +483,62 @@ pub fn lrem(self: *Client, key: []const u8, count: i64, element: []const u8) !i6
 
 pub fn ltrim(self: *Client, key: []const u8, start: i64, stop: i64) !void {
     return self.withConnection(Connection.ltrim, .{ key, start, stop });
+}
+
+// --- Set commands ---
+
+pub fn sadd(self: *Client, key: []const u8, members: []const []const u8) !i64 {
+    return self.withConnection(Connection.sadd, .{ key, members });
+}
+
+pub fn srem(self: *Client, key: []const u8, members: []const []const u8) !i64 {
+    return self.withConnection(Connection.srem, .{ key, members });
+}
+
+pub fn scard(self: *Client, key: []const u8) !i64 {
+    return self.withConnection(Connection.scard, .{key});
+}
+
+pub fn sismember(self: *Client, key: []const u8, member: []const u8) !bool {
+    return self.withConnection(Connection.sismember, .{ key, member });
+}
+
+/// See `Connection.smembers`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn smembers(self: *Client, key: []const u8) !iterator.StringIterator {
+    return .init(try self.queryPooled("SMEMBERS", &.{key}));
+}
+
+/// See `Connection.sinter`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn sinter(self: *Client, keys: []const []const u8) !iterator.StringIterator {
+    return .init(try self.queryPooled("SINTER", keys));
+}
+
+/// See `Connection.sunion`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn sunion(self: *Client, keys: []const []const u8) !iterator.StringIterator {
+    return .init(try self.queryPooled("SUNION", keys));
+}
+
+/// See `Connection.sdiff`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn sdiff(self: *Client, keys: []const []const u8) !iterator.StringIterator {
+    return .init(try self.queryPooled("SDIFF", keys));
+}
+
+/// See `Connection.spop`. The result holds a pooled connection until
+/// `deinit`.
+pub fn spop(self: *Client, key: []const u8) !BorrowedString {
+    return .init(try self.queryPooled("SPOP", &.{key}));
+}
+
+pub fn spopAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.spopAlloc, .{ allocator, key });
+}
+
+pub fn spopBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.spopBuf, .{ buf, key });
 }
 
 // --- Server commands ---

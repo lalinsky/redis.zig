@@ -14,6 +14,7 @@ pub const max_keys = 64;
 
 pub const FieldValue = protocol.FieldValue;
 pub const KeyValue = protocol.KeyValue;
+pub const KeyType = protocol.KeyType;
 
 node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
@@ -255,9 +256,20 @@ pub fn mget(self: *Connection, keys: []const []const u8) !iterator.NullableStrin
 
 /// DEL key [key ...] - Delete one or more keys
 pub fn del(self: *Connection, keys: []const []const u8) !i64 {
+    return self.keysCommand("DEL", keys);
+}
+
+/// UNLINK key [key ...] - Delete keys, freeing their memory in the
+/// background. Returns how many were removed.
+pub fn unlink(self: *Connection, keys: []const []const u8) !i64 {
+    return self.keysCommand("UNLINK", keys);
+}
+
+/// A command whose arguments are a list of keys, returning an integer.
+fn keysCommand(self: *Connection, name: []const u8, keys: []const []const u8) !i64 {
     if (keys.len > max_keys) return error.TooManyKeys;
     var args_buf: [max_keys + 1][]const u8 = undefined;
-    args_buf[0] = "DEL";
+    args_buf[0] = name;
     @memcpy(args_buf[1 .. 1 + keys.len], keys);
     return self.command(args_buf[0 .. 1 + keys.len], Reply.readInteger, .{});
 }
@@ -301,11 +313,50 @@ pub fn ttl(self: *Connection, key: []const u8) !i64 {
 
 /// EXISTS key [key ...] - Determine if keys exist
 pub fn exists(self: *Connection, keys: []const []const u8) !i64 {
-    if (keys.len > max_keys) return error.TooManyKeys;
-    var args_buf: [max_keys + 1][]const u8 = undefined;
-    args_buf[0] = "EXISTS";
-    @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    return self.command(args_buf[0 .. 1 + keys.len], Reply.readInteger, .{});
+    return self.keysCommand("EXISTS", keys);
+}
+
+/// PEXPIRE key milliseconds - Set a timeout on a key in milliseconds.
+/// Returns false if the key doesn't exist.
+pub fn pexpire(self: *Connection, key: []const u8, milliseconds: i64) !bool {
+    var ms_buf: [20]u8 = undefined;
+    return try self.command(&.{ "PEXPIRE", key, protocol.formatInt(&ms_buf, milliseconds) }, Reply.readInteger, .{}) == 1;
+}
+
+/// EXPIREAT key unix-time-seconds - Set the time at which a key expires.
+/// Returns false if the key doesn't exist.
+pub fn expireAt(self: *Connection, key: []const u8, unix_seconds: i64) !bool {
+    var time_buf: [20]u8 = undefined;
+    return try self.command(&.{ "EXPIREAT", key, protocol.formatInt(&time_buf, unix_seconds) }, Reply.readInteger, .{}) == 1;
+}
+
+/// PERSIST key - Remove the timeout of a key. Returns false if the key
+/// doesn't exist or has no timeout.
+pub fn persist(self: *Connection, key: []const u8) !bool {
+    return try self.command(&.{ "PERSIST", key }, Reply.readInteger, .{}) == 1;
+}
+
+/// PTTL key - Get the time to live for a key in milliseconds: -1 if it has
+/// no timeout, -2 if it doesn't exist
+pub fn pttl(self: *Connection, key: []const u8) !i64 {
+    return self.command(&.{ "PTTL", key }, Reply.readInteger, .{});
+}
+
+/// RENAME key newkey - Rename a key, replacing `new_key` if it exists
+pub fn rename(self: *Connection, key: []const u8, new_key: []const u8) !void {
+    try self.command(&.{ "RENAME", key, new_key }, protocol.readOk, .{});
+}
+
+/// RENAMENX key newkey - Rename a key, unless `new_key` exists. Returns
+/// false if it does.
+pub fn renameNx(self: *Connection, key: []const u8, new_key: []const u8) !bool {
+    return try self.command(&.{ "RENAMENX", key, new_key }, Reply.readInteger, .{}) == 1;
+}
+
+/// TYPE key - Get the type of the value stored at a key, `.none` if it
+/// doesn't exist
+pub fn keyType(self: *Connection, key: []const u8) !KeyType {
+    return self.command(&.{ "TYPE", key }, protocol.readKeyType, .{});
 }
 
 // --- Hash commands ---
@@ -417,22 +468,24 @@ pub fn hmget(self: *Connection, key: []const u8, fields: []const []const u8) !it
 /// LPUSH key element [element ...] - Prepend elements to a list, returns its
 /// new length
 pub fn lpush(self: *Connection, key: []const u8, elements: []const []const u8) !i64 {
-    return self.push("LPUSH", key, elements);
+    return self.keyListCommand("LPUSH", key, elements);
 }
 
 /// RPUSH key element [element ...] - Append elements to a list, returns its
 /// new length
 pub fn rpush(self: *Connection, key: []const u8, elements: []const []const u8) !i64 {
-    return self.push("RPUSH", key, elements);
+    return self.keyListCommand("RPUSH", key, elements);
 }
 
-fn push(self: *Connection, name: []const u8, key: []const u8, elements: []const []const u8) !i64 {
-    if (elements.len > max_keys) return error.TooManyKeys;
+/// A command whose arguments are a key and a list of items, returning an
+/// integer.
+fn keyListCommand(self: *Connection, name: []const u8, key: []const u8, items: []const []const u8) !i64 {
+    if (items.len > max_keys) return error.TooManyKeys;
     var args_buf: [max_keys + 2][]const u8 = undefined;
     args_buf[0] = name;
     args_buf[1] = key;
-    @memcpy(args_buf[2 .. 2 + elements.len], elements);
-    return self.command(args_buf[0 .. 2 + elements.len], Reply.readInteger, .{});
+    @memcpy(args_buf[2 .. 2 + items.len], items);
+    return self.command(args_buf[0 .. 2 + items.len], Reply.readInteger, .{});
 }
 
 /// LPOP key - Remove and return the first element of a list, borrowed from
@@ -605,6 +658,81 @@ pub fn ltrim(self: *Connection, key: []const u8, start: i64, stop: i64) !void {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
     try self.command(&.{ "LTRIM", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }, protocol.readOk, .{});
+}
+
+// --- Set commands ---
+
+/// SADD key member [member ...] - Add members to a set, returns how many
+/// were new
+pub fn sadd(self: *Connection, key: []const u8, members: []const []const u8) !i64 {
+    return self.keyListCommand("SADD", key, members);
+}
+
+/// SREM key member [member ...] - Remove members from a set, returns how
+/// many were removed
+pub fn srem(self: *Connection, key: []const u8, members: []const []const u8) !i64 {
+    return self.keyListCommand("SREM", key, members);
+}
+
+/// SCARD key - Get the number of members of a set
+pub fn scard(self: *Connection, key: []const u8) !i64 {
+    return self.command(&.{ "SCARD", key }, Reply.readInteger, .{});
+}
+
+/// SISMEMBER key member - Determine if a value is a member of a set
+pub fn sismember(self: *Connection, key: []const u8, member: []const u8) !bool {
+    return try self.command(&.{ "SISMEMBER", key, member }, Reply.readInteger, .{}) == 1;
+}
+
+/// SMEMBERS key - Iterate over the members of a set
+///
+/// The iterator holds the connection until `deinit`.
+pub fn smembers(self: *Connection, key: []const u8) !iterator.StringIterator {
+    return .init(try self.query("SMEMBERS", &.{key}));
+}
+
+/// SINTER key [key ...] - Iterate over the members of the intersection of
+/// sets
+///
+/// The iterator holds the connection until `deinit`.
+pub fn sinter(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
+    return .init(try self.query("SINTER", keys));
+}
+
+/// SUNION key [key ...] - Iterate over the members of the union of sets
+///
+/// The iterator holds the connection until `deinit`.
+pub fn sunion(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
+    return .init(try self.query("SUNION", keys));
+}
+
+/// SDIFF key [key ...] - Iterate over the members of the first set that
+/// aren't in the others
+///
+/// The iterator holds the connection until `deinit`.
+pub fn sdiff(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
+    return .init(try self.query("SDIFF", keys));
+}
+
+/// SPOP key - Remove and return a random member of a set, borrowed from the
+/// read buffer, null if the set is empty
+///
+/// The result holds the connection until `deinit`. Like `lpop`, the member
+/// is removed before it's read, so one that can't be read is lost.
+pub fn spop(self: *Connection, key: []const u8) !BorrowedString {
+    return .init(try self.query("SPOP", &.{key}));
+}
+
+/// SPOP key - Remove and return a random member of a set, copied into
+/// memory from `allocator`
+pub fn spopAlloc(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.command(&.{ "SPOP", key }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// SPOP key - Remove and return a random member of a set, copied into
+/// `buf`
+pub fn spopBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
+    return self.command(&.{ "SPOP", key }, protocol.readBulkBuf, .{buf});
 }
 
 // --- Server commands ---
@@ -1163,6 +1291,88 @@ test "blpop and brpop" {
     try std.testing.expectEqual(null, try conn.blpopAlloc(std.testing.allocator, &.{"blpop_a"}, .zero));
     try std.testing.expectEqual(null, try conn.blpopAlloc(std.testing.allocator, &.{"blpop_a"}, .fromSeconds(-1)));
     try std.testing.expect(zero_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds() < 500);
+}
+
+test "key and expiry commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    _ = try conn.del(&.{ "keys_a", "keys_b", "keys_list", "keys_missing" });
+    try conn.set("keys_a", "1", .{});
+
+    try std.testing.expectEqual(.string, try conn.keyType("keys_a"));
+    try std.testing.expectEqual(.none, try conn.keyType("keys_missing"));
+    _ = try conn.rpush("keys_list", &.{"x"});
+    try std.testing.expectEqual(.list, try conn.keyType("keys_list"));
+
+    try std.testing.expectEqual(-1, try conn.pttl("keys_a"));
+    try std.testing.expect(try conn.pexpire("keys_a", 60_000));
+    const ms = try conn.pttl("keys_a");
+    try std.testing.expect(ms > 50_000 and ms <= 60_000);
+    try std.testing.expect(try conn.persist("keys_a"));
+    try std.testing.expect(!try conn.persist("keys_a"));
+    try std.testing.expect(!try conn.pexpire("keys_missing", 1000));
+    try std.testing.expectEqual(-2, try conn.pttl("keys_missing"));
+
+    // A time in the past deletes the key.
+    try std.testing.expect(try conn.expireAt("keys_list", 1));
+    try std.testing.expectEqual(.none, try conn.keyType("keys_list"));
+
+    try conn.rename("keys_a", "keys_b");
+    try std.testing.expectEqual(.none, try conn.keyType("keys_a"));
+    try conn.set("keys_a", "2", .{});
+    try std.testing.expect(!try conn.renameNx("keys_a", "keys_b"));
+    try std.testing.expectError(error.RedisError, conn.rename("keys_missing", "keys_b"));
+
+    try std.testing.expectEqual(2, try conn.unlink(&.{ "keys_a", "keys_b", "keys_missing" }));
+}
+
+test "sets" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    _ = try conn.del(&.{ "set_a", "set_b" });
+    try std.testing.expectEqual(3, try conn.sadd("set_a", &.{ "x", "y", "z" }));
+    try std.testing.expectEqual(0, try conn.sadd("set_a", &.{"x"}));
+    try std.testing.expectEqual(2, try conn.sadd("set_b", &.{ "y", "w" }));
+    try std.testing.expectEqual(3, try conn.scard("set_a"));
+    try std.testing.expect(try conn.sismember("set_a", "x"));
+    try std.testing.expect(!try conn.sismember("set_a", "w"));
+
+    const expectMembers = struct {
+        fn check(it: *iterator.StringIterator, expected: []const []const u8) !void {
+            defer it.deinit();
+            var count: usize = 0;
+            while (try it.next()) |member| : (count += 1) {
+                for (expected) |e| {
+                    if (std.mem.eql(u8, e, member)) break;
+                } else return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqual(expected.len, count);
+        }
+    }.check;
+    var members = try conn.smembers("set_a");
+    try expectMembers(&members, &.{ "x", "y", "z" });
+    var inter = try conn.sinter(&.{ "set_a", "set_b" });
+    try expectMembers(&inter, &.{"y"});
+    var unio = try conn.sunion(&.{ "set_a", "set_b" });
+    try expectMembers(&unio, &.{ "x", "y", "z", "w" });
+    var diff = try conn.sdiff(&.{ "set_a", "set_b" });
+    try expectMembers(&diff, &.{ "x", "z" });
+
+    try std.testing.expectEqual(1, try conn.srem("set_b", &.{ "w", "missing" }));
+    {
+        var popped = try conn.spop("set_b");
+        defer popped.deinit();
+        try std.testing.expectEqualStrings("y", popped.value.?);
+    }
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(null, try conn.spopBuf(&buf, "set_b"));
+    const owned = (try conn.spopAlloc(std.testing.allocator, "set_a")).?;
+    defer std.testing.allocator.free(owned);
+    try std.testing.expectEqual(2, try conn.scard("set_a"));
 }
 
 test "set NX (only if not exists)" {

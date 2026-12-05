@@ -12,7 +12,7 @@ const FieldValue = @import("protocol.zig").FieldValue;
 
 /// An iterator over the items of an array reply. `Item` is the type `next`
 /// returns:
-/// - `[]const u8`: strings, none of them nil (HKEYS, HVALS)
+/// - `[]const u8`: strings, none of them nil (HKEYS, HVALS, LRANGE, SMEMBERS, ...)
 /// - `?[]const u8`: strings, null for a missing key or field (MGET, HMGET)
 /// - `FieldValue`: pairs of field and value (HGETALL)
 pub fn Iterator(comptime Item: type) type {
