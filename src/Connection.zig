@@ -1496,6 +1496,8 @@ test "string commands" {
     try std.testing.expect(ttl_ms > 50_000 and ttl_ms <= 60_001);
     try conn.set("str_c", "z", .{ .at = now.subDuration(.fromSeconds(1)) });
     try std.testing.expectEqual(0, try conn.exists(&.{"str_c"}));
+    try conn.set("str_c", "z", .{ .at = .zero });
+    try std.testing.expectEqual(0, try conn.exists(&.{"str_c"}));
     try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .in = .zero }));
 }
 

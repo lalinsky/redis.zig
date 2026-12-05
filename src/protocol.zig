@@ -139,7 +139,9 @@ pub fn setArgs(buf: *[7][]const u8, num_buf: *[32]u8, key: []const u8, value: []
             len += 2;
         },
         .at => |timestamp| {
-            buf[len..][0..2].* = expiryArgs(num_buf, "EXAT", "PXAT", timestamp.nanoseconds);
+            // Redis rejects times at or before the epoch, so send the
+            // earliest time it accepts, which also deletes the key.
+            buf[len..][0..2].* = expiryArgs(num_buf, "EXAT", "PXAT", @max(timestamp.nanoseconds, 1));
             len += 2;
         },
     }
@@ -257,7 +259,8 @@ pub fn readOk(reply: *Reply) Reply.Error!void {
 pub fn readOkOrNil(reply: *Reply) Reply.Error!bool {
     switch (try reply.peekKind()) {
         .simple_string, .err => {
-            _ = try reply.readStatus();
+            // Not QUEUED, which would mean the SET hasn't run yet.
+            if (!std.mem.eql(u8, try reply.readStatus(), "OK")) return error.UnexpectedType;
             return true;
         },
         .bulk_string => {
@@ -276,6 +279,16 @@ test "writeCommand" {
     try std.testing.expectEqualStrings("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", writer.buffered());
 }
 
+test "readOkOrNil" {
+    var reader: std.Io.Reader = .fixed("+OK\r\n$-1\r\n+QUEUED\r\n");
+    var reply = Reply.init(&reader);
+    try std.testing.expect(try readOkOrNil(&reply));
+    reply = Reply.init(&reader);
+    try std.testing.expect(!try readOkOrNil(&reply));
+    reply = Reply.init(&reader);
+    try std.testing.expectError(error.UnexpectedType, readOkOrNil(&reply));
+}
+
 test "setArgs" {
     var buf: [7][]const u8 = undefined;
     var num_buf: [32]u8 = undefined;
@@ -292,6 +305,8 @@ test "setArgs" {
     try check(&.{ "SET", "k", "v", "PX", "1" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromNanoseconds(1) }, &.{}));
     try check(&.{ "SET", "k", "v", "PX", "-1" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromNanoseconds(-1_500_000) }, &.{}));
     try check(&.{ "SET", "k", "v", "EXAT", "1700000000" }, setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s) }, &.{}));
+    try check(&.{ "SET", "k", "v", "PXAT", "1" }, setArgs(&buf, &num_buf, "k", "v", .{ .at = .zero }, &.{}));
+    try check(&.{ "SET", "k", "v", "PXAT", "1" }, setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(-1_500_000) }, &.{}));
     try check(
         &.{ "SET", "k", "v", "PXAT", "39614081257132168796772", "XX", "GET" },
         setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(std.math.maxInt(i96)) }, &.{ "XX", "GET" }),
