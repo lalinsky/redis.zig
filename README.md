@@ -52,21 +52,41 @@ pub fn main(init: std.process.Init) !void {
 
 ### Memory
 
-Commands that return strings or arrays take an `Allocator` as their first
-argument. The result is allocated from it and owned by the caller. Each
-allocation has its final size, so an arena works well: you free everything
-at once. With other allocators, free each string and then the slice.
+Commands that return a single string take an `Allocator` as their first
+argument. The string is allocated from it and owned by the caller. If the
+allocator runs out of memory, the command returns `error.OutOfMemory` and
+the connection stays usable. `getBuf(buf, key)` reads a value into a buffer
+you provide instead, and returns `error.ValueTooLarge` if it doesn't fit.
 
-If the allocator runs out of memory, the command returns `error.OutOfMemory`
-and the rest of the reply is skipped, so the connection stays usable.
+Commands that return many values, such as `mget` or `hgetall`, return an
+iterator that reads them straight from the connection:
 
-`getBuf(buf, key)` reads a value into a buffer you provide. It returns
-`error.ValueTooLarge` if the value doesn't fit.
+```zig
+var it = try client.hgetall("user:1");
+defer it.deinit();
+while (try it.next()) |pair| {
+    std.debug.print("{s} = {s}\n", .{ pair.field, pair.value });
+}
+```
+
+- `next()` returns items borrowed from the connection's read buffer, valid
+  until the next call. An item, as encoded on the wire, has to fit in the
+  read buffer (`read_buffer_size`); for `hgetall` that is the field and the
+  value together, with their headers. A longer one returns
+  `error.ValueTooLarge` and stays unread.
+- `nextAlloc(allocator)` copies the item into memory from `allocator`,
+  without a length limit. Use it for items you keep, or after
+  `error.ValueTooLarge`.
+- `remaining()` tells how many items haven't been read yet.
+- The iterator holds its connection until `deinit`, which skips the items
+  that weren't read, so you can stop at any point. On `Client`, other
+  commands meanwhile use other connections from the pool.
 
 ### String Commands
 
 - `get(allocator, key)` - Get the value of a key
 - `getBuf(buf, key)` - Get the value of a key into a buffer
+- `mget(keys)` - Iterate over the values of keys, null for a missing key
 - `set(key, value, opts)` - Set the string value of a key
   - Options: `ex` (expire seconds), `nx` (only if not exists), `xx` (only if exists), `get` (return old value)
 - `del(keys)` - Delete one or more keys
@@ -87,10 +107,10 @@ and the rest of the reply is skipped, so the connection stays usable.
 - `hexists(key, field)` - Determine if a hash field exists
 - `hlen(key)` - Get the number of fields in a hash
 - `hincrby(key, field, delta)` - Increment the integer value of a hash field
-- `hgetall(allocator, key)` - Get all fields and values in a hash
-- `hkeys(allocator, key)` - Get all field names in a hash
-- `hvals(allocator, key)` - Get all values in a hash
-- `hmget(allocator, key, fields)` - Get the values of multiple hash fields
+- `hgetall(key)` - Iterate over the fields and values of a hash
+- `hkeys(key)` - Iterate over the field names of a hash
+- `hvals(key)` - Iterate over the values of a hash
+- `hmget(key, fields)` - Iterate over the values of hash fields, null for a missing field
 
 ### Query Cursor
 
@@ -160,8 +180,8 @@ and the connection stays usable. An error while reading or writing, after
 which the rest of a reply is unknown, breaks the connection. On `Client`, a
 broken connection is closed and the command is retried on a new one
 (`retry_attempts`, 2 by default), unless the task was canceled. Pipelines
-aren't retried, and `query` is retried only until its reply starts to
-arrive. The command may already have run, so a retry can apply it twice.
+aren't retried. `query` and the commands that return iterators are retried
+only until their reply starts to arrive. The command may already have run, so a retry can apply it twice.
 Set `retry_attempts = 0` where that matters. On a dedicated `Connection`,
 commands then return `error.ConnectionBroken`; close it and connect again.
 

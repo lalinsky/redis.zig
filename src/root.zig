@@ -12,6 +12,10 @@ pub const SetOpts = Connection.SetOpts;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
 pub const Value = @import("protocol.zig").Value;
+pub const Iterator = @import("iterator.zig").Iterator;
+pub const StringIterator = @import("iterator.zig").StringIterator;
+pub const NullableStringIterator = @import("iterator.zig").NullableStringIterator;
+pub const FieldValueIterator = @import("iterator.zig").FieldValueIterator;
 
 /// Connect to a single Redis server with default options.
 pub fn connect(gpa: Allocator, io: std.Io, server: []const u8) !Client {
@@ -25,5 +29,6 @@ test {
     _ = Pool;
     _ = Reply;
     _ = @import("protocol.zig");
+    _ = @import("iterator.zig");
     _ = @import("testing.zig");
 }

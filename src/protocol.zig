@@ -133,61 +133,6 @@ pub fn readOkOrNil(reply: *Reply) Reply.Error!void {
     }
 }
 
-/// An array of bulk strings, none of them nil.
-pub fn readStrings(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})![][]u8 {
-    const len = try reply.readArray() orelse return error.UnexpectedType;
-    const items = try allocator.alloc([]u8, len);
-    var count: usize = 0;
-    errdefer {
-        for (items[0..count]) |item| allocator.free(item);
-        allocator.free(items);
-    }
-    for (items) |*item| {
-        item.* = try readBulk(reply, allocator) orelse return error.UnexpectedType;
-        count += 1;
-    }
-    return items;
-}
-
-/// An array of bulk strings, each of them possibly nil.
-pub fn readOptStrings(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})![]?[]u8 {
-    const len = try reply.readArray() orelse return error.UnexpectedType;
-    const items = try allocator.alloc(?[]u8, len);
-    var count: usize = 0;
-    errdefer {
-        for (items[0..count]) |item| if (item) |s| allocator.free(s);
-        allocator.free(items);
-    }
-    for (items) |*item| {
-        item.* = try readBulk(reply, allocator);
-        count += 1;
-    }
-    return items;
-}
-
-/// A flat array of field, value, field, value, ...
-pub fn readFieldPairs(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})![]FieldValue {
-    const len = try reply.readArray() orelse return error.UnexpectedType;
-    if (len % 2 != 0) return error.UnexpectedType;
-    const pairs = try allocator.alloc(FieldValue, len / 2);
-    var count: usize = 0;
-    errdefer {
-        for (pairs[0..count]) |fv| {
-            allocator.free(fv.field);
-            allocator.free(fv.value);
-        }
-        allocator.free(pairs);
-    }
-    for (pairs) |*fv| {
-        const field = try readBulk(reply, allocator) orelse return error.UnexpectedType;
-        errdefer allocator.free(field);
-        const value = try readBulk(reply, allocator) orelse return error.UnexpectedType;
-        fv.* = .{ .field = field, .value = value };
-        count += 1;
-    }
-    return pairs;
-}
-
 test "writeCommand" {
     var buf: [64]u8 = undefined;
     var writer: Writer = .fixed(&buf);
@@ -198,25 +143,10 @@ test "writeCommand" {
 
 test "a status reply is not a value" {
     // GET inside MULTI answers +QUEUED.
-    var reader: std.Io.Reader = .fixed("+QUEUED\r\n*2\r\n$1\r\na\r\n+QUEUED\r\n:7\r\n");
+    var reader: std.Io.Reader = .fixed("+QUEUED\r\n:7\r\n");
 
     var reply = Reply.init(&reader);
     try std.testing.expectError(error.UnexpectedType, readBulk(&reply, std.testing.allocator));
-    try reply.finish();
-
-    reply = Reply.init(&reader);
-    try std.testing.expectError(error.UnexpectedType, readOptStrings(&reply, std.testing.allocator));
-    try reply.finish();
-
-    reply = Reply.init(&reader);
-    try std.testing.expectEqual(7, try reply.readInteger());
-}
-
-test "an error inside an array leaves the rest to skip" {
-    var reader: std.Io.Reader = .fixed("*3\r\n$1\r\na\r\n-ERR boom\r\n$1\r\nb\r\n:7\r\n");
-
-    var reply = Reply.init(&reader);
-    try std.testing.expectError(error.RedisError, readOptStrings(&reply, std.testing.allocator));
     try reply.finish();
 
     reply = Reply.init(&reader);
@@ -258,30 +188,6 @@ test "out of memory keeps the connection in step" {
     try expectOutOfMemoryKeepsStep("$5\r\nhello\r\n", readBulk, struct {
         fn free(allocator: Allocator, s: ?[]u8) void {
             if (s) |str| allocator.free(str);
-        }
-    }.free);
-
-    try expectOutOfMemoryKeepsStep("*3\r\n$3\r\nfoo\r\n$-1\r\n$3\r\nbar\r\n", readOptStrings, struct {
-        fn free(allocator: Allocator, items: []?[]u8) void {
-            for (items) |item| if (item) |s| allocator.free(s);
-            allocator.free(items);
-        }
-    }.free);
-
-    try expectOutOfMemoryKeepsStep("*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n", readStrings, struct {
-        fn free(allocator: Allocator, items: [][]u8) void {
-            for (items) |item| allocator.free(item);
-            allocator.free(items);
-        }
-    }.free);
-
-    try expectOutOfMemoryKeepsStep("*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n", readFieldPairs, struct {
-        fn free(allocator: Allocator, pairs: []FieldValue) void {
-            for (pairs) |fv| {
-                allocator.free(fv.field);
-                allocator.free(fv.value);
-            }
-            allocator.free(pairs);
         }
     }.free);
 

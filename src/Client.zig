@@ -4,6 +4,7 @@ const Connection = @import("Connection.zig");
 const Pipeline = @import("Pipeline.zig");
 const Pool = @import("Pool.zig");
 const Reply = @import("Reply.zig");
+const iterator = @import("iterator.zig");
 
 const log = std.log.scoped(.redis);
 
@@ -213,6 +214,12 @@ pub fn set(self: *Client, key: []const u8, value: []const u8, opts: SetOpts) !vo
     return self.withConnection(Connection.set, .{ key, value, opts });
 }
 
+/// See `Connection.mget`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn mget(self: *Client, keys: []const []const u8) !iterator.NullableStringIterator {
+    return .init(try self.queryPooled("MGET", keys));
+}
+
 pub fn del(self: *Client, keys: []const []const u8) !i64 {
     return self.withConnection(Connection.del, .{keys});
 }
@@ -275,20 +282,32 @@ pub fn hincrby(self: *Client, key: []const u8, field: []const u8, delta: i64) !i
     return self.withConnection(Connection.hincrby, .{ key, field, delta });
 }
 
-pub fn hgetall(self: *Client, allocator: Allocator, key: []const u8) ![]FieldValue {
-    return self.withConnection(Connection.hgetall, .{ allocator, key });
+/// See `Connection.hgetall`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn hgetall(self: *Client, key: []const u8) !iterator.FieldValueIterator {
+    return .init(try self.queryPooled("HGETALL", &.{key}));
 }
 
-pub fn hkeys(self: *Client, allocator: Allocator, key: []const u8) ![][]u8 {
-    return self.withConnection(Connection.hkeys, .{ allocator, key });
+/// See `Connection.hkeys`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn hkeys(self: *Client, key: []const u8) !iterator.StringIterator {
+    return .init(try self.queryPooled("HKEYS", &.{key}));
 }
 
-pub fn hvals(self: *Client, allocator: Allocator, key: []const u8) ![][]u8 {
-    return self.withConnection(Connection.hvals, .{ allocator, key });
+/// See `Connection.hvals`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn hvals(self: *Client, key: []const u8) !iterator.StringIterator {
+    return .init(try self.queryPooled("HVALS", &.{key}));
 }
 
-pub fn hmget(self: *Client, allocator: Allocator, key: []const u8, fields: []const []const u8) ![]?[]u8 {
-    return self.withConnection(Connection.hmget, .{ allocator, key, fields });
+/// See `Connection.hmget`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn hmget(self: *Client, key: []const u8, fields: []const []const u8) !iterator.NullableStringIterator {
+    if (fields.len > Connection.max_keys) return error.TooManyKeys;
+    var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
+    args_buf[0] = key;
+    @memcpy(args_buf[1 .. 1 + fields.len], fields);
+    return .init(try self.queryPooled("HMGET", args_buf[0 .. 1 + fields.len]));
 }
 
 // --- Server commands ---
@@ -518,6 +537,37 @@ test "Client query keeps the connection after a value too large to borrow" {
 
     try std.testing.expect(!client.pool.isEmpty());
     try client.ping();
+}
+
+test "Client iterators hold the connection until deinit" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
+    defer client.deinit();
+
+    _ = try client.del(&.{"client_iter_hash"});
+    _ = try client.hmset("client_iter_hash", &.{
+        .{ .field = "a", .value = "1" },
+        .{ .field = "b", .value = "2" },
+    });
+
+    {
+        var it = try client.hgetall("client_iter_hash");
+        defer it.deinit();
+        try std.testing.expect(client.pool.isEmpty());
+
+        // Another command meanwhile runs on another connection.
+        try std.testing.expectEqual(2, try client.hlen("client_iter_hash"));
+
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const pair = (try it.nextAlloc(arena.allocator())).?;
+        try std.testing.expect(pair.field.len == 1);
+        // Stop early. deinit skips the rest.
+    }
+    try std.testing.expect(!client.pool.isEmpty());
+
+    var values = try client.mget(&.{ "client_iter_missing", "client_iter_missing" });
+    defer values.deinit();
+    while (try values.next()) |value| try std.testing.expectEqual(null, value);
 }
 
 test "canceling a query isn't retried" {
