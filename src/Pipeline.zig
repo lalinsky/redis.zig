@@ -163,6 +163,38 @@ pub fn incrbyfloat(self: *Pipeline, key: []const u8, delta: f64) !void {
     try self.queue(&.{ "INCRBYFLOAT", key, protocol.formatFloat(&delta_buf, delta) }, .bulk_string);
 }
 
+pub fn getex(self: *Pipeline, key: []const u8, expiry: Connection.Expiry) !void {
+    var args_buf: [4][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    args_buf[0] = "GETEX";
+    const args = protocol.getexArgs(args_buf[1..4], &num_buf, key, expiry);
+    try self.queue(args_buf[0 .. 1 + args.len], .bulk_string);
+}
+
+pub fn getrange(self: *Pipeline, key: []const u8, start: i64, end: i64) !void {
+    var start_buf: [20]u8 = undefined;
+    var end_buf: [20]u8 = undefined;
+    try self.queue(&.{ "GETRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }, .bulk_string);
+}
+
+pub fn setrange(self: *Pipeline, key: []const u8, offset: usize, value: []const u8) !void {
+    var offset_buf: [20]u8 = undefined;
+    try self.queue(&.{ "SETRANGE", key, protocol.formatInt(&offset_buf, offset), value }, .integer);
+}
+
+pub fn copy(self: *Pipeline, source: []const u8, destination: []const u8, opts: Connection.CopyOpts) !void {
+    const args: []const []const u8 = if (opts.replace) &.{ "COPY", source, destination, "REPLACE" } else &.{ "COPY", source, destination };
+    try self.queue(args, .integer);
+}
+
+pub fn expiretime(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "EXPIRETIME", key }, .integer);
+}
+
+pub fn pexpiretime(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "PEXPIRETIME", key }, .integer);
+}
+
 pub fn del(self: *Pipeline, keys: []const []const u8) !void {
     if (keys.len > Connection.max_keys) return error.TooManyKeys;
     var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
@@ -329,6 +361,14 @@ pub fn llen(self: *Pipeline, key: []const u8) !void {
     try self.queue(&.{ "LLEN", key }, .integer);
 }
 
+pub fn lmove(self: *Pipeline, source: []const u8, destination: []const u8, from: Connection.ListEnd, to: Connection.ListEnd) !void {
+    try self.queue(&.{ "LMOVE", source, destination, from.arg(), to.arg() }, .bulk_string);
+}
+
+pub fn linsert(self: *Pipeline, key: []const u8, position: Connection.InsertPosition, pivot: []const u8, element: []const u8) !void {
+    try self.queue(&.{ "LINSERT", key, position.arg(), pivot, element }, .integer);
+}
+
 pub fn lindex(self: *Pipeline, key: []const u8, index: i64) !void {
     var index_buf: [20]u8 = undefined;
     try self.queue(&.{ "LINDEX", key, protocol.formatInt(&index_buf, index) }, .bulk_string);
@@ -366,6 +406,14 @@ pub fn scard(self: *Pipeline, key: []const u8) !void {
 
 pub fn sismember(self: *Pipeline, key: []const u8, member: []const u8) !void {
     try self.queue(&.{ "SISMEMBER", key, member }, .integer);
+}
+
+pub fn smove(self: *Pipeline, source: []const u8, destination: []const u8, member: []const u8) !void {
+    try self.queue(&.{ "SMOVE", source, destination, member }, .integer);
+}
+
+pub fn srandmember(self: *Pipeline, key: []const u8) !void {
+    try self.queue(&.{ "SRANDMEMBER", key }, .bulk_string);
 }
 
 pub fn spop(self: *Pipeline, key: []const u8) !void {
@@ -696,6 +744,44 @@ test "pipeline sorted set commands" {
     try std.testing.expectEqual(2, results[3].integer);
     try std.testing.expectEqual(1, results[4].integer);
     try std.testing.expectEqual(1, results[5].integer);
+}
+
+test "pipeline misc commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{ "pipe_misc_a", "pipe_misc_b", "pipe_misc_list", "pipe_misc_set", "pipe_misc_set2" });
+    try conn.set("pipe_misc_a", "hello", .none);
+    _ = try conn.rpush("pipe_misc_list", &.{ "a", "b" });
+    _ = try conn.sadd("pipe_misc_set", &.{"m"});
+
+    var pipe = Pipeline.init(&conn, null);
+    try pipe.getex("pipe_misc_a", .{ .in = .fromSeconds(60) });
+    try pipe.expiretime("pipe_misc_a");
+    try pipe.pexpiretime("pipe_misc_missing");
+    try pipe.getrange("pipe_misc_a", 1, 2);
+    try pipe.setrange("pipe_misc_a", 5, "!");
+    try pipe.copy("pipe_misc_a", "pipe_misc_b", .{});
+    try pipe.lmove("pipe_misc_list", "pipe_misc_list", .left, .right);
+    try pipe.linsert("pipe_misc_list", .before, "a", "x");
+    try pipe.srandmember("pipe_misc_set");
+    try pipe.smove("pipe_misc_set", "pipe_misc_set2", "m");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const results = try pipe.exec(arena.allocator());
+
+    try std.testing.expectEqualStrings("hello", results[0].bulk_string.?);
+    try std.testing.expect(results[1].integer > 0);
+    try std.testing.expectEqual(-2, results[2].integer);
+    try std.testing.expectEqualStrings("el", results[3].bulk_string.?);
+    try std.testing.expectEqual(6, results[4].integer);
+    try std.testing.expectEqual(1, results[5].integer);
+    try std.testing.expectEqualStrings("a", results[6].bulk_string.?);
+    try std.testing.expectEqual(3, results[7].integer);
+    try std.testing.expectEqualStrings("m", results[8].bulk_string.?);
+    try std.testing.expectEqual(1, results[9].integer);
+    _ = try conn.del(&.{ "pipe_misc_a", "pipe_misc_b", "pipe_misc_list", "pipe_misc_set2" });
 }
 
 test "pipeline error handling" {

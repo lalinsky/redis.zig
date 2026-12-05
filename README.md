@@ -8,7 +8,7 @@ Works with Zig 0.16 and 0.17.
 
 - Async I/O via std.Io
 - Connection pooling
-- RESP2 protocol implementation
+- RESP2 protocol implementation, for Redis 6.2 and later (7.0 for `expiretime`)
 - String, key, hash, list, set and sorted set commands
 - Iterators and borrowed values that read replies without allocating
 - Retry logic with configurable attempts and intervals
@@ -121,6 +121,9 @@ buffer.
 - `setget(key, value, expiry)` - Set the value and return the old one, also as `setgetAlloc`/`setgetBuf`
 - `mset(pairs)`, `msetnx(pairs)` - Set the values of keys (`msetnx` only if none exists), as `redis.KeyValue` pairs
 - `getdel(key)` - Get the value of a key and delete it, also as `getdelAlloc`/`getdelBuf`
+- `getex(key, expiry)` - Get the value of a key and set (`.none` removes, `.keep_ttl` keeps) its timeout, also as `getexAlloc`/`getexBuf`
+- `getrange(key, start, end)` - Get part of a value, also as `getrangeAlloc`/`getrangeBuf`
+- `setrange(key, offset, value)` - Overwrite part of a value
 - `append(key, value)` - Append a value to a key
 - `strlen(key)` - Get the length of the value of a key
 - `incr(key)` - Increment the integer value of a key by one
@@ -137,6 +140,8 @@ buffer.
 - `expireat(key, unix_seconds)` - Set the time at which a key expires
 - `persist(key)` - Remove the timeout of a key
 - `ttl(key)`, `pttl(key)` - Get the time to live of a key in seconds or milliseconds
+- `expiretime(key)`, `pexpiretime(key)` - Get the Unix time at which a key expires
+- `copy(source, destination, opts)` - Copy the value of a key; `.{ .replace = true }` overwrites the destination
 - `rename(key, new_key)`, `renamenx(key, new_key)` - Rename a key
 - `keyType(key)` - Get the type of the value stored at a key, as `redis.KeyType`
 
@@ -162,6 +167,10 @@ buffer.
 - `lpop(key)`, `rpop(key)` - Remove and return the first or last element, also as `lpopAlloc`/`lpopBuf` and so on
 - `lpopCount(key, count)`, `rpopCount(key, count)` - Remove and iterate over up to `count` elements
 - `blpop(keys, timeout)`, `brpop(keys, timeout)` - Like `lpop`/`rpop` on the first non-empty list, waiting up to `timeout`; returns the key and the element, also as `blpopAlloc`/`brpopAlloc`
+- `lmove(source, destination, from, to)` - Move an element between ends of lists (`redis.ListEnd`), also as `lmoveAlloc`/`lmoveBuf`
+- `blmove(source, destination, from, to, timeout)` - Like `lmove`, waiting for an element, also as `blmoveAlloc`
+- `linsert(key, position, pivot, element)` - Insert an element before or after another (`redis.InsertPosition`)
+- `lpos(key, element)` - Get the index of an element
 - `llen(key)` - Get the length of a list
 - `lrange(key, start, stop)` - Iterate over a range of elements
 - `lindex(key, index)` - Get an element by its index, also as `lindexAlloc`/`lindexBuf`
@@ -169,7 +178,7 @@ buffer.
 - `lrem(key, count, element)` - Remove elements equal to `element`
 - `ltrim(key, start, stop)` - Keep only a range of elements
 
-The timeout of `blpop` and `brpop` is a `?std.Io.Duration`: null waits
+The timeout of `blpop`, `brpop` and `blmove` is a `?std.Io.Duration`: null waits
 forever, and a zero duration returns almost at once. A `read_timeout` has to
 be longer than it.
 
@@ -180,6 +189,9 @@ be longer than it.
 - `sismember(key, member)` - Determine if a value is a member of a set
 - `smembers(key)` - Iterate over the members of a set
 - `sinter(keys)`, `sunion(keys)`, `sdiff(keys)` - Iterate over the intersection, union or difference of sets
+- `smove(source, destination, member)` - Move a member between sets
+- `srandmember(key)` - Get a random member, also as `srandmemberAlloc`/`srandmemberBuf`
+- `srandmemberCount(key, count)` - Iterate over random members
 - `spop(key)` - Remove and return a random member, also as `spopAlloc`/`spopBuf`
 
 ### Sorted Set Commands

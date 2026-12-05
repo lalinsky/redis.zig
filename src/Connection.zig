@@ -18,6 +18,9 @@ pub const KeyValue = protocol.KeyValue;
 pub const KeyType = protocol.KeyType;
 pub const Expiry = protocol.Expiry;
 pub const ScanOpts = protocol.ScanOpts;
+pub const ListEnd = protocol.ListEnd;
+pub const InsertPosition = protocol.InsertPosition;
+pub const CopyOpts = protocol.CopyOpts;
 
 node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
@@ -315,6 +318,69 @@ pub fn incrbyfloat(self: *Connection, key: []const u8, delta: f64) !f64 {
     return self.command(&.{ "INCRBYFLOAT", key, protocol.formatFloat(&delta_buf, delta) }, protocol.readFloat, .{});
 }
 
+/// GETEX key - Get the value of a key and set its expiry, borrowed from the
+/// read buffer, null if it doesn't exist. `.keep_ttl` leaves the timeout
+/// as it is and `.none` removes it.
+///
+/// The result holds the connection until `deinit`.
+pub fn getex(self: *Connection, key: []const u8, expiry: Expiry) !BorrowedString {
+    var args_buf: [3][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    return .init(try self.query("GETEX", protocol.getexArgs(&args_buf, &num_buf, key, expiry)));
+}
+
+/// GETEX key - Get the value of a key and set its expiry, copied into
+/// memory from `allocator`
+pub fn getexAlloc(self: *Connection, allocator: Allocator, key: []const u8, expiry: Expiry) !?[]u8 {
+    var args_buf: [4][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    args_buf[0] = "GETEX";
+    const args = protocol.getexArgs(args_buf[1..4], &num_buf, key, expiry);
+    return self.command(args_buf[0 .. 1 + args.len], protocol.readBulkAlloc, .{allocator});
+}
+
+/// GETEX key - Get the value of a key and set its expiry, copied into `buf`
+pub fn getexBuf(self: *Connection, buf: []u8, key: []const u8, expiry: Expiry) !?[]u8 {
+    var args_buf: [4][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    args_buf[0] = "GETEX";
+    const args = protocol.getexArgs(args_buf[1..4], &num_buf, key, expiry);
+    return self.command(args_buf[0 .. 1 + args.len], protocol.readBulkBuf, .{buf});
+}
+
+/// GETRANGE key start end - Get the bytes of a value from `start` to `end`,
+/// inclusive, borrowed from the read buffer. Negative offsets count from
+/// the end. A missing key is an empty string.
+///
+/// The result holds the connection until `deinit`.
+pub fn getrange(self: *Connection, key: []const u8, start: i64, end: i64) !BorrowedString {
+    var start_buf: [20]u8 = undefined;
+    var end_buf: [20]u8 = undefined;
+    return .init(try self.query("GETRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }));
+}
+
+/// GETRANGE key start end - Get part of a value, copied into memory from
+/// `allocator`
+pub fn getrangeAlloc(self: *Connection, allocator: Allocator, key: []const u8, start: i64, end: i64) ![]u8 {
+    var start_buf: [20]u8 = undefined;
+    var end_buf: [20]u8 = undefined;
+    return try self.command(&.{ "GETRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }, protocol.readBulkAlloc, .{allocator}) orelse error.UnexpectedType;
+}
+
+/// GETRANGE key start end - Get part of a value, copied into `buf`
+pub fn getrangeBuf(self: *Connection, buf: []u8, key: []const u8, start: i64, end: i64) ![]u8 {
+    var start_buf: [20]u8 = undefined;
+    var end_buf: [20]u8 = undefined;
+    return try self.command(&.{ "GETRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }, protocol.readBulkBuf, .{buf}) orelse error.UnexpectedType;
+}
+
+/// SETRANGE key offset value - Overwrite part of a value from `offset`,
+/// padding with zero bytes if needed. Returns the new length.
+pub fn setrange(self: *Connection, key: []const u8, offset: usize, value: []const u8) !i64 {
+    var offset_buf: [20]u8 = undefined;
+    return self.command(&.{ "SETRANGE", key, protocol.formatInt(&offset_buf, offset), value }, Reply.readInteger, .{});
+}
+
 /// DEL key [key ...] - Delete one or more keys
 pub fn del(self: *Connection, keys: []const []const u8) !i64 {
     return self.keysCommand("DEL", keys);
@@ -412,6 +478,24 @@ pub fn rename(self: *Connection, key: []const u8, new_key: []const u8) !void {
 /// false if it does.
 pub fn renamenx(self: *Connection, key: []const u8, new_key: []const u8) !bool {
     return try self.command(&.{ "RENAMENX", key, new_key }, Reply.readInteger, .{}) == 1;
+}
+
+/// COPY source destination [REPLACE] - Copy the value of a key. Returns
+/// false if `destination` exists, unless `opts.replace` is set.
+pub fn copy(self: *Connection, source: []const u8, destination: []const u8, opts: CopyOpts) !bool {
+    const args: []const []const u8 = if (opts.replace) &.{ "COPY", source, destination, "REPLACE" } else &.{ "COPY", source, destination };
+    return try self.command(args, Reply.readInteger, .{}) == 1;
+}
+
+/// EXPIRETIME key - Get the Unix time in seconds at which a key expires: -1
+/// if it has no timeout, -2 if it doesn't exist
+pub fn expiretime(self: *Connection, key: []const u8) !i64 {
+    return self.command(&.{ "EXPIRETIME", key }, Reply.readInteger, .{});
+}
+
+/// PEXPIRETIME key - Like `expiretime`, in milliseconds
+pub fn pexpiretime(self: *Connection, key: []const u8) !i64 {
+    return self.command(&.{ "PEXPIRETIME", key }, Reply.readInteger, .{});
 }
 
 /// TYPE key - Get the type of the value stored at a key, `.none` if it
@@ -676,6 +760,55 @@ fn blockingPopAlloc(self: *Connection, name: []const u8, allocator: Allocator, k
     return self.command(args_buf[0 .. keys.len + 2], protocol.readKeyValueAlloc, .{allocator});
 }
 
+/// LMOVE source destination LEFT|RIGHT LEFT|RIGHT - Move an element from
+/// one end of `source` to an end of `destination`, and return it borrowed
+/// from the read buffer, null if `source` is empty
+///
+/// The result holds the connection until `deinit`. An element that can't
+/// be read is still moved.
+pub fn lmove(self: *Connection, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd) !BorrowedString {
+    return .init(try self.query("LMOVE", &.{ source, destination, from.arg(), to.arg() }));
+}
+
+/// LMOVE - Like `lmove`, with the element copied into memory from
+/// `allocator`
+pub fn lmoveAlloc(self: *Connection, allocator: Allocator, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd) !?[]u8 {
+    return self.command(&.{ "LMOVE", source, destination, from.arg(), to.arg() }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// LMOVE - Like `lmove`, with the element copied into `buf`
+pub fn lmoveBuf(self: *Connection, buf: []u8, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd) !?[]u8 {
+    return self.command(&.{ "LMOVE", source, destination, from.arg(), to.arg() }, protocol.readBulkBuf, .{buf});
+}
+
+/// BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout - Like `lmove`,
+/// waiting up to `timeout` for `source` to have an element, or forever if
+/// it's null. Returns null on timeout. See `blpop` about timeouts.
+pub fn blmove(self: *Connection, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !BorrowedString {
+    var timeout_buf: [32]u8 = undefined;
+    return .init(try self.query("BLMOVE", &.{ source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) }));
+}
+
+/// BLMOVE - Like `blmove`, with the element copied into memory from
+/// `allocator`
+pub fn blmoveAlloc(self: *Connection, allocator: Allocator, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !?[]u8 {
+    var timeout_buf: [32]u8 = undefined;
+    return self.command(&.{ "BLMOVE", source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// LINSERT key BEFORE|AFTER pivot element - Insert an element before or
+/// after the first `pivot`. Returns the new length, -1 if `pivot` wasn't
+/// found, or 0 if the list doesn't exist.
+pub fn linsert(self: *Connection, key: []const u8, position: InsertPosition, pivot: []const u8, element: []const u8) !i64 {
+    return self.command(&.{ "LINSERT", key, position.arg(), pivot, element }, Reply.readInteger, .{});
+}
+
+/// LPOS key element - Get the index of the first occurrence of an element,
+/// null if it isn't in the list
+pub fn lpos(self: *Connection, key: []const u8, element: []const u8) !?i64 {
+    return self.command(&.{ "LPOS", key, element }, protocol.readIntegerOrNull, .{});
+}
+
 /// LLEN key - Get the length of a list
 pub fn llen(self: *Connection, key: []const u8) !i64 {
     return self.command(&.{ "LLEN", key }, Reply.readInteger, .{});
@@ -786,6 +919,41 @@ pub fn sunion(self: *Connection, keys: []const []const u8) !iterator.StringItera
 /// The iterator holds the connection until `deinit`.
 pub fn sdiff(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
     return .init(try self.query("SDIFF", keys));
+}
+
+/// SMOVE source destination member - Move a member from one set to another.
+/// Returns false if it isn't in `source`.
+pub fn smove(self: *Connection, source: []const u8, destination: []const u8, member: []const u8) !bool {
+    return try self.command(&.{ "SMOVE", source, destination, member }, Reply.readInteger, .{}) == 1;
+}
+
+/// SRANDMEMBER key - Get a random member of a set, borrowed from the read
+/// buffer, null if the set is empty
+///
+/// The result holds the connection until `deinit`.
+pub fn srandmember(self: *Connection, key: []const u8) !BorrowedString {
+    return .init(try self.query("SRANDMEMBER", &.{key}));
+}
+
+/// SRANDMEMBER key - Get a random member of a set, copied into memory from
+/// `allocator`
+pub fn srandmemberAlloc(self: *Connection, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.command(&.{ "SRANDMEMBER", key }, protocol.readBulkAlloc, .{allocator});
+}
+
+/// SRANDMEMBER key - Get a random member of a set, copied into `buf`
+pub fn srandmemberBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
+    return self.command(&.{ "SRANDMEMBER", key }, protocol.readBulkBuf, .{buf});
+}
+
+/// SRANDMEMBER key count - Iterate over up to `count` distinct random
+/// members, or exactly `-count` members that may repeat if `count` is
+/// negative
+///
+/// The iterator holds the connection until `deinit`.
+pub fn srandmemberCount(self: *Connection, key: []const u8, count: i64) !iterator.StringIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.query("SRANDMEMBER", &.{ key, protocol.formatInt(&count_buf, count) }));
 }
 
 /// SPOP key - Remove and return a random member of a set, borrowed from the
@@ -1660,6 +1828,117 @@ test "string commands" {
     try conn.set("str_c", "z", .{ .at = .zero });
     try std.testing.expectEqual(0, try conn.exists(&.{"str_c"}));
     try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .in = .zero }));
+}
+
+test "getex, getrange, setrange, copy and expiretime" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{ "misc_a", "misc_b" });
+
+    try conn.set("misc_a", "Hello World", .none);
+    {
+        var value = try conn.getex("misc_a", .{ .in = .fromSeconds(60) });
+        defer value.deinit();
+        try std.testing.expectEqualStrings("Hello World", value.value.?);
+    }
+    try std.testing.expect(try conn.ttl("misc_a") > 50);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("Hello World", (try conn.getexBuf(&buf, "misc_a", .keep_ttl)).?);
+    try std.testing.expect(try conn.ttl("misc_a") > 50);
+    const exp = try conn.expiretime("misc_a");
+    try std.testing.expect(exp > 1_700_000_000);
+    // EXPIRETIME rounds to whole seconds.
+    try std.testing.expect(@abs(try conn.pexpiretime("misc_a") - exp * 1000) <= 1000);
+    const owned = (try conn.getexAlloc(std.testing.allocator, "misc_a", .none)).?;
+    std.testing.allocator.free(owned);
+    try std.testing.expectEqual(-1, try conn.ttl("misc_a"));
+    try std.testing.expectEqual(-1, try conn.expiretime("misc_a"));
+    try std.testing.expectEqual(-2, try conn.expiretime("misc_missing"));
+    try std.testing.expectEqual(null, try conn.getexBuf(&buf, "misc_missing", .none));
+
+    {
+        var part = try conn.getrange("misc_a", 0, 4);
+        defer part.deinit();
+        try std.testing.expectEqualStrings("Hello", part.value.?);
+    }
+    try std.testing.expectEqualStrings("World", try conn.getrangeBuf(&buf, "misc_a", -5, -1));
+    const empty = try conn.getrangeAlloc(std.testing.allocator, "misc_missing", 0, -1);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    try std.testing.expectEqual(11, try conn.setrange("misc_a", 6, "Redis"));
+    try std.testing.expectEqualStrings("Hello Redis", try conn.getrangeBuf(&buf, "misc_a", 0, -1));
+
+    try std.testing.expect(try conn.copy("misc_a", "misc_b", .{}));
+    try std.testing.expect(!try conn.copy("misc_a", "misc_b", .{}));
+    try conn.set("misc_a", "changed", .none);
+    try std.testing.expect(try conn.copy("misc_a", "misc_b", .{ .replace = true }));
+    try std.testing.expectEqualStrings("changed", (try conn.getBuf(&buf, "misc_b")).?);
+    _ = try conn.del(&.{ "misc_a", "misc_b" });
+}
+
+test "lmove, blmove, linsert, lpos, smove and srandmember" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{ "move_src", "move_dst", "move_set_a", "move_set_b" });
+
+    _ = try conn.rpush("move_src", &.{ "a", "b", "c" });
+    {
+        var moved = try conn.lmove("move_src", "move_dst", .left, .right);
+        defer moved.deinit();
+        try std.testing.expectEqualStrings("a", moved.value.?);
+    }
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("c", (try conn.lmoveBuf(&buf, "move_src", "move_dst", .right, .left)).?);
+    // move_src: b, move_dst: c a
+    const owned = (try conn.lmoveAlloc(std.testing.allocator, "move_src", "move_dst", .left, .left)).?;
+    std.testing.allocator.free(owned);
+    try std.testing.expectEqual(null, try conn.lmoveBuf(&buf, "move_src", "move_dst", .left, .left));
+    {
+        var moved = try conn.blmove("move_src", "move_dst", .left, .left, .fromMilliseconds(10));
+        defer moved.deinit();
+        try std.testing.expectEqual(null, moved.value);
+    }
+    try std.testing.expectEqual(null, try conn.blmoveAlloc(std.testing.allocator, "move_src", "move_dst", .left, .left, .zero));
+    {
+        // The element comes from move_dst itself: rotate it.
+        var moved = try conn.blmove("move_dst", "move_dst", .right, .left, null);
+        defer moved.deinit();
+        try std.testing.expectEqualStrings("a", moved.value.?);
+    }
+    // move_dst: a b c
+    try std.testing.expectEqual(0, try conn.lpos("move_dst", "a"));
+    try std.testing.expectEqual(2, try conn.lpos("move_dst", "c"));
+    try std.testing.expectEqual(null, try conn.lpos("move_dst", "x"));
+    try std.testing.expectEqual(4, try conn.linsert("move_dst", .before, "c", "x"));
+    try std.testing.expectEqual(5, try conn.linsert("move_dst", .after, "c", "y"));
+    try std.testing.expectEqual(-1, try conn.linsert("move_dst", .after, "missing", "z"));
+    try std.testing.expectEqual(0, try conn.linsert("move_missing", .after, "a", "z"));
+    try std.testing.expectEqual(2, try conn.lpos("move_dst", "x"));
+
+    _ = try conn.sadd("move_set_a", &.{ "x", "y" });
+    try std.testing.expect(try conn.smove("move_set_a", "move_set_b", "x"));
+    try std.testing.expect(!try conn.smove("move_set_a", "move_set_b", "x"));
+    {
+        var member = try conn.srandmember("move_set_a");
+        defer member.deinit();
+        try std.testing.expectEqualStrings("y", member.value.?);
+    }
+    try std.testing.expectEqualStrings("x", (try conn.srandmemberBuf(&buf, "move_set_b")).?);
+    try std.testing.expectEqual(null, try conn.srandmemberAlloc(std.testing.allocator, "move_missing"));
+    {
+        var it = try conn.srandmemberCount("move_set_a", -3);
+        defer it.deinit();
+        try std.testing.expectEqual(3, it.remaining());
+        while (try it.next()) |member| try std.testing.expectEqualStrings("y", member);
+    }
+    {
+        var it = try conn.srandmemberCount("move_set_a", 3);
+        defer it.deinit();
+        try std.testing.expectEqual(1, it.remaining());
+    }
+    _ = try conn.del(&.{ "move_dst", "move_set_a", "move_set_b" });
 }
 
 test "scan commands" {
