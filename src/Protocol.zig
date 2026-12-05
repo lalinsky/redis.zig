@@ -110,7 +110,8 @@ pub fn skipValue(self: Protocol) Error!void {
             const len = try std.fmt.parseInt(i64, resp.data, 10);
             if (len == -1) return;
             if (len < 0) return error.ProtocolError;
-            try self.reader.discardAll(@as(usize, @intCast(len)) + 2);
+            try self.reader.discardAll(@intCast(len));
+            try self.consumeCRLF();
         },
         '*' => {
             const len = try std.fmt.parseInt(i64, resp.data, 10);
@@ -139,7 +140,8 @@ fn abortArray(self: Protocol, err: (Error || error{OutOfMemory}), remaining: usi
 /// allocation fails, the body is discarded before returning the error.
 fn allocBulkString(self: Protocol, allocator: std.mem.Allocator, size: usize) (Error || error{OutOfMemory})![]u8 {
     return allocator.alloc(u8, size) catch |err| {
-        try self.reader.discardAll(size + 2);
+        try self.reader.discardAll(size);
+        try self.consumeCRLF();
         return err;
     };
 }
@@ -464,6 +466,17 @@ test "error inside array consumes the whole reply" {
 
     try std.testing.expectError(error.RedisError, protocol.readOptBulkStringArrayAlloc(std.testing.allocator));
     try std.testing.expectEqual(7, try protocol.readIntegerResponse());
+}
+
+test "skipping a value checks its terminator" {
+    // The value's terminator is "\r:" instead of "\r\n".
+    var reader: std.Io.Reader = .fixed("*2\r\n$1\r\nx\r:7\r\n");
+    try std.testing.expectError(error.ProtocolError, testProtocol(&reader).skipValue());
+
+    // The same when an allocation fails and the reader skips the value.
+    reader = .fixed("$1\r\nx\r:7\r\n");
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.ProtocolError, testProtocol(&reader).readBulkStringResponseAlloc(failing.allocator()));
 }
 
 /// Fail each allocation in turn and check that the reply is always fully
