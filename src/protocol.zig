@@ -162,6 +162,35 @@ fn expiryArgs(buf: *[32]u8, seconds_name: []const u8, ms_name: []const u8, ns: i
     return .{ ms_name, std.fmt.bufPrint(buf, "{d}", .{ms}) catch unreachable };
 }
 
+/// Options of the SCAN family.
+pub const ScanOpts = struct {
+    /// Only return elements matching this glob-style pattern.
+    match: ?[]const u8 = null,
+    /// A hint of how many elements to look at per call, at least 1.
+    count: ?usize = null,
+};
+
+/// Build the arguments of a SCAN-family command after its name, in `buf`:
+/// the key (except for SCAN), the cursor and the options.
+pub fn scanArgs(buf: *[6][]const u8, num_bufs: *[2][20]u8, key: ?[]const u8, cursor: u64, opts: ScanOpts) []const []const u8 {
+    var len: usize = 0;
+    if (key) |k| {
+        buf[len] = k;
+        len += 1;
+    }
+    buf[len] = formatInt(&num_bufs[0], cursor);
+    len += 1;
+    if (opts.match) |pattern| {
+        buf[len..][0..2].* = .{ "MATCH", pattern };
+        len += 2;
+    }
+    if (opts.count) |count| {
+        buf[len..][0..2].* = .{ "COUNT", formatInt(&num_bufs[1], count) };
+        len += 2;
+    }
+    return buf[0..len];
+}
+
 /// Format an integer argument into `buf`.
 pub fn formatInt(buf: *[20]u8, n: anytype) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{n}) catch unreachable;
@@ -347,6 +376,22 @@ test "setArgs" {
     try check(
         &.{ "SET", "k", "v", "PXAT", "39614081257132168796772", "XX", "GET" },
         setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(std.math.maxInt(i96)) }, &.{ "XX", "GET" }),
+    );
+}
+
+test "scanArgs" {
+    var buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    const check = struct {
+        fn check(expected: []const []const u8, actual: []const []const u8) !void {
+            try std.testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
+        }
+    }.check;
+    try check(&.{"0"}, scanArgs(&buf, &num_bufs, null, 0, .{}));
+    try check(
+        &.{ "k", "18446744073709551615", "MATCH", "a*", "COUNT", "100" },
+        scanArgs(&buf, &num_bufs, "k", std.math.maxInt(u64), .{ .match = "a*", .count = 100 }),
     );
 }
 

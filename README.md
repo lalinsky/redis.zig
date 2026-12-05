@@ -198,6 +198,29 @@ Scores are `f64`; `std.math.inf(f64)` works as an open end of a range.
 - `zrangeWithScores`, `zrevrangeWithScores`, `zrangebyscoreWithScores` - The same, as `redis.MemberScore` pairs
 - `zpopmin(key, count)`, `zpopmax(key, count)` - Remove and iterate over the members with the lowest or highest scores
 
+### Scanning
+
+`scan`, `hscan`, `sscan` and `zscan` read one page of keys, hash fields,
+set members or sorted set members at a time, without blocking the server
+like `KEYS` or `smembers` on a large set. Start with cursor 0 and pass each
+page's `cursor` to the next call, until it's 0:
+
+```zig
+var cursor: u64 = 0;
+while (true) {
+    var page = try client.scan(cursor, .{ .match = "user:*", .count = 100 });
+    defer page.deinit();
+    while (try page.next()) |key| {
+        std.debug.print("{s}\n", .{key});
+    }
+    cursor = page.cursor;
+    if (cursor == 0) break;
+}
+```
+
+A page can be empty before the scan ends, and an element can appear more
+than once. Each page holds a connection until `deinit`, like an iterator.
+
 ### Query Cursor
 
 `query(name, args)` sends a command and returns a `redis.Reply` cursor that

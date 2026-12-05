@@ -40,6 +40,7 @@ pub const Options = struct {
 
 // Re-export types for convenience
 pub const Expiry = Connection.Expiry;
+pub const ScanOpts = Connection.ScanOpts;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
 pub const MemberScore = Connection.MemberScore;
@@ -705,6 +706,40 @@ pub fn zpopmax(self: *Client, key: []const u8, count: usize) !iterator.MemberSco
     return .init(try self.queryPooled("ZPOPMAX", &.{ key, protocol.formatInt(&count_buf, count) }));
 }
 
+// --- Scan commands ---
+
+/// See `Connection.scan`. Each page holds a pooled connection until
+/// `deinit`, and the next page may use another one.
+pub fn scan(self: *Client, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
+    var args_buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    return .init(try self.queryPooled("SCAN", protocol.scanArgs(&args_buf, &num_bufs, null, cursor, opts)));
+}
+
+/// See `Connection.hscan`. Each page holds a pooled connection until
+/// `deinit`.
+pub fn hscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.FieldValueScanPage {
+    var args_buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    return .init(try self.queryPooled("HSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+}
+
+/// See `Connection.sscan`. Each page holds a pooled connection until
+/// `deinit`.
+pub fn sscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
+    var args_buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    return .init(try self.queryPooled("SSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+}
+
+/// See `Connection.zscan`. Each page holds a pooled connection until
+/// `deinit`.
+pub fn zscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.MemberScoreScanPage {
+    var args_buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    return .init(try self.queryPooled("ZSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+}
+
 // --- Server commands ---
 
 pub fn ping(self: *Client) !void {
@@ -886,6 +921,28 @@ test "Client connection reused after RedisError" {
 
     // Verify connection was reused
     try std.testing.expect(!client.pool.isEmpty());
+}
+
+test "Client scan returns each page's connection to the pool" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
+    defer client.deinit();
+
+    var name_buf: [32]u8 = undefined;
+    for (0..20) |i| {
+        try client.set(try std.fmt.bufPrint(&name_buf, "client_scan:{d}", .{i}), "x", .none);
+    }
+    var count: usize = 0;
+    var cursor: u64 = 0;
+    while (true) {
+        var page = try client.scan(cursor, .{ .match = "client_scan:*", .count = 5 });
+        defer page.deinit();
+        while (try page.next()) |_| count += 1;
+        cursor = page.cursor;
+        if (cursor == 0) break;
+    }
+    try std.testing.expect(count >= 20);
+    try std.testing.expect(!client.pool.isEmpty());
+    for (0..20) |i| _ = try client.del(&.{try std.fmt.bufPrint(&name_buf, "client_scan:{d}", .{i})});
 }
 
 test "Client keeps the connection when getBuf runs out of space" {
