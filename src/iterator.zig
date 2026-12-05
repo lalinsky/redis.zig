@@ -43,6 +43,7 @@ pub fn Iterator(comptime Item: type) type {
         /// Skip the items that weren't read and give the connection back.
         pub fn deinit(self: *Self) void {
             self.reply.deinit();
+            self.* = undefined;
         }
 
         /// The number of items not read yet.

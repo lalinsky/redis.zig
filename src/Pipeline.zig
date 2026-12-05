@@ -85,7 +85,7 @@ fn readResult(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) !R
         .simple_string => if (protocol.readOk(&reply)) .ok else |err| err,
         .ok_or_nil => if (protocol.readOkOrNil(&reply)) .ok else |err| err,
         .integer => if (reply.readInteger()) |v| .{ .integer = v } else |err| err,
-        .bulk_string => if (protocol.readBulk(&reply, allocator)) |v| .{ .bulk_string = v } else |err| err,
+        .bulk_string => if (protocol.readBulkAlloc(&reply, allocator)) |v| .{ .bulk_string = v } else |err| err,
     };
     return result catch |err| switch (err) {
         error.RedisError => .{ .redis_error = {} },

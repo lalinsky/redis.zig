@@ -106,8 +106,14 @@ fn rejectStatus(reply: *Reply) Reply.Error!void {
     }
 }
 
+/// A bulk string, borrowed until the next call on `reply`, or null for nil.
+pub fn readBulk(reply: *Reply) Reply.Error!?[]const u8 {
+    try rejectStatus(reply);
+    return reply.readString();
+}
+
 /// A bulk string, copied into memory from `allocator`, or null for nil.
-pub fn readBulk(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})!?[]u8 {
+pub fn readBulkAlloc(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})!?[]u8 {
     try rejectStatus(reply);
     return reply.readStringAlloc(allocator);
 }
@@ -146,7 +152,7 @@ test "a status reply is not a value" {
     var reader: std.Io.Reader = .fixed("+QUEUED\r\n:7\r\n");
 
     var reply = Reply.init(&reader);
-    try std.testing.expectError(error.UnexpectedType, readBulk(&reply, std.testing.allocator));
+    try std.testing.expectError(error.UnexpectedType, readBulkAlloc(&reply, std.testing.allocator));
     try reply.finish();
 
     reply = Reply.init(&reader);
@@ -185,7 +191,7 @@ fn expectOutOfMemoryKeepsStep(
 }
 
 test "out of memory keeps the connection in step" {
-    try expectOutOfMemoryKeepsStep("$5\r\nhello\r\n", readBulk, struct {
+    try expectOutOfMemoryKeepsStep("$5\r\nhello\r\n", readBulkAlloc, struct {
         fn free(allocator: Allocator, s: ?[]u8) void {
             if (s) |str| allocator.free(str);
         }

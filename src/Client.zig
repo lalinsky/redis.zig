@@ -5,6 +5,7 @@ const Pipeline = @import("Pipeline.zig");
 const Pool = @import("Pool.zig");
 const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
+const BorrowedString = @import("BorrowedString.zig");
 
 const log = std.log.scoped(.redis);
 
@@ -202,8 +203,14 @@ fn parseServer(server: []const u8) ?struct { []const u8, u16 } {
 
 // --- String commands ---
 
-pub fn get(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.get, .{ allocator, key });
+/// See `Connection.get`. The result holds a pooled connection until
+/// `deinit`.
+pub fn get(self: *Client, key: []const u8) !BorrowedString {
+    return .init(try self.queryPooled("GET", &.{key}));
+}
+
+pub fn getAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
+    return self.withConnection(Connection.getAlloc, .{ allocator, key });
 }
 
 pub fn getBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
@@ -254,8 +261,18 @@ pub fn exists(self: *Client, keys: []const []const u8) !i64 {
 
 // --- Hash commands ---
 
-pub fn hget(self: *Client, allocator: Allocator, key: []const u8, field: []const u8) !?[]u8 {
-    return self.withConnection(Connection.hget, .{ allocator, key, field });
+/// See `Connection.hget`. The result holds a pooled connection until
+/// `deinit`.
+pub fn hget(self: *Client, key: []const u8, field: []const u8) !BorrowedString {
+    return .init(try self.queryPooled("HGET", &.{ key, field }));
+}
+
+pub fn hgetAlloc(self: *Client, allocator: Allocator, key: []const u8, field: []const u8) !?[]u8 {
+    return self.withConnection(Connection.hgetAlloc, .{ allocator, key, field });
+}
+
+pub fn hgetBuf(self: *Client, buf: []u8, key: []const u8, field: []const u8) !?[]u8 {
+    return self.withConnection(Connection.hgetBuf, .{ buf, key, field });
 }
 
 pub fn hset(self: *Client, key: []const u8, field: []const u8, value: []const u8) !i64 {
@@ -354,11 +371,34 @@ test "Client get/set" {
 
     try client.set("client_test_key", "client_test_value", .{});
 
-    const value = try client.get(std.testing.allocator, "client_test_key");
+    const value = try client.getAlloc(std.testing.allocator, "client_test_key");
     defer if (value) |v| std.testing.allocator.free(v);
 
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("client_test_value", value.?);
+}
+
+test "Client get holds the connection until deinit" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
+    defer client.deinit();
+
+    try client.set("client_borrowed", "value", .{});
+    {
+        var value = try client.get("client_borrowed");
+        defer value.deinit();
+        try std.testing.expect(client.pool.isEmpty());
+        try std.testing.expectEqualStrings("value", value.value.?);
+    }
+    try std.testing.expect(!client.pool.isEmpty());
+
+    // An error reply releases the connection too.
+    _ = try client.del(&.{"client_borrowed_list"});
+    {
+        var reply = try client.query("RPUSH", &.{ "client_borrowed_list", "x" });
+        reply.deinit();
+    }
+    try std.testing.expectError(error.RedisError, client.get("client_borrowed_list"));
+    try std.testing.expect(!client.pool.isEmpty());
 }
 
 test "Client get non-existent returns null" {
