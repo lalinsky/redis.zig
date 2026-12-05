@@ -23,6 +23,11 @@ pub const StringIterator = @import("iterator.zig").StringIterator;
 pub const NullableStringIterator = @import("iterator.zig").NullableStringIterator;
 pub const FieldValueIterator = @import("iterator.zig").FieldValueIterator;
 pub const MemberScoreIterator = @import("iterator.zig").MemberScoreIterator;
+pub const ScanPage = @import("iterator.zig").ScanPage;
+pub const StringScanPage = @import("iterator.zig").StringScanPage;
+pub const FieldValueScanPage = @import("iterator.zig").FieldValueScanPage;
+pub const MemberScoreScanPage = @import("iterator.zig").MemberScoreScanPage;
+pub const ScanOpts = Connection.ScanOpts;
 
 /// Connect to a single Redis server with default options.
 pub fn connect(gpa: Allocator, io: std.Io, server: []const u8) !Client {

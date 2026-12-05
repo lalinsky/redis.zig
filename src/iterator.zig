@@ -104,10 +104,65 @@ pub fn Iterator(comptime Item: type) type {
     };
 }
 
+/// One page of a SCAN-family reply: the cursor of the next page and an
+/// iterator over the elements of this one. Pass `cursor` to the next call;
+/// the scan is complete when it's 0. A page may have no elements even if
+/// the scan isn't complete, and an element may be returned more than once.
+pub fn ScanPage(comptime Item: type) type {
+    return struct {
+        /// The cursor of the next page, 0 if this is the last one.
+        cursor: u64,
+        items: Iterator(Item),
+
+        const Self = @This();
+
+        /// Read the cursor and the header of the elements. On an error,
+        /// `reply` is closed.
+        pub fn init(reply: Reply) !Self {
+            var r = reply;
+            const cursor = readCursor(&r) catch |err| {
+                r.deinit();
+                return err;
+            };
+            return .{ .cursor = cursor, .items = try .init(r) };
+        }
+
+        fn readCursor(r: *Reply) Reply.Error!u64 {
+            if (try r.readArray() != 2) return error.UnexpectedType;
+            const cursor = try r.readString() orelse return error.UnexpectedType;
+            return std.fmt.parseInt(u64, cursor, 10);
+        }
+
+        /// Skip the elements that weren't read and give the connection back.
+        pub fn deinit(self: *Self) void {
+            self.items.deinit();
+            self.* = undefined;
+        }
+
+        /// See `Iterator.remaining`.
+        pub fn remaining(self: *const Self) usize {
+            return self.items.remaining();
+        }
+
+        /// See `Iterator.next`.
+        pub fn next(self: *Self) Reply.Error!?Item {
+            return self.items.next();
+        }
+
+        /// See `Iterator.nextAlloc`.
+        pub fn nextAlloc(self: *Self, allocator: Allocator) (Reply.Error || error{OutOfMemory})!?Iterator(Item).OwnedItem {
+            return self.items.nextAlloc(allocator);
+        }
+    };
+}
+
 pub const StringIterator = Iterator([]const u8);
 pub const NullableStringIterator = Iterator(?[]const u8);
 pub const FieldValueIterator = Iterator(FieldValue);
 pub const MemberScoreIterator = Iterator(MemberScore);
+pub const StringScanPage = ScanPage([]const u8);
+pub const FieldValueScanPage = ScanPage(FieldValue);
+pub const MemberScoreScanPage = ScanPage(MemberScore);
 
 test "iterate over strings" {
     var reader: std.Io.Reader = .fixed("*3\r\n$1\r\na\r\n$-1\r\n$2\r\nbc\r\n");
@@ -165,6 +220,41 @@ test "iterate over members and scores" {
     try std.testing.expectEqual(-std.math.inf(f64), second.score);
     try std.testing.expectError(error.InvalidCharacter, it.nextAlloc(std.testing.allocator));
     try std.testing.expectEqual(null, try it.next());
+}
+
+test "scan page" {
+    var reader: std.Io.Reader = .fixed("*2\r\n$2\r\n17\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n:7\r\n");
+    var page: StringScanPage = try .init(.init(&reader));
+    try std.testing.expectEqual(17, page.cursor);
+    try std.testing.expectEqual(2, page.remaining());
+    try std.testing.expectEqualStrings("a", (try page.next()).?);
+    page.deinit();
+    // deinit skipped the rest of the page.
+    var next_reply: Reply = .init(&reader);
+    try std.testing.expectEqual(7, try next_reply.readInteger());
+}
+
+test "a scan page that isn't [cursor, elements]" {
+    var reader: std.Io.Reader = .fixed("*3\r\n$1\r\n0\r\n*0\r\n:1\r\n:7\r\n");
+    try std.testing.expectError(error.UnexpectedType, StringScanPage.init(.init(&reader)));
+    var next_reply: Reply = .init(&reader);
+    try std.testing.expectEqual(7, try next_reply.readInteger());
+
+    const cases = [_]struct { []const u8, anyerror }{
+        .{ "*2\r\n$1\r\nx\r\n*0\r\n", error.InvalidCharacter },
+        .{ "*2\r\n$-1\r\n*0\r\n", error.UnexpectedType },
+        .{ "*-1\r\n", error.UnexpectedType },
+        .{ "-ERR nope\r\n", error.RedisError },
+        .{ "*2\r\n$1\r\n0\r\n*1\r\n$1\r\nf\r\n", error.UnexpectedType },
+    };
+    for (cases) |case| {
+        const bytes, const expected = case;
+        var buf: [64]u8 = undefined;
+        reader = .fixed(try std.fmt.bufPrint(&buf, "{s}:7\r\n", .{bytes}));
+        try std.testing.expectError(expected, FieldValueScanPage.init(.init(&reader)));
+        next_reply = .init(&reader);
+        try std.testing.expectEqual(7, try next_reply.readInteger());
+    }
 }
 
 test "a nil array has no items, an odd one isn't pairs" {

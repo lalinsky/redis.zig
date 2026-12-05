@@ -17,6 +17,7 @@ pub const MemberScore = protocol.MemberScore;
 pub const KeyValue = protocol.KeyValue;
 pub const KeyType = protocol.KeyType;
 pub const Expiry = protocol.Expiry;
+pub const ScanOpts = protocol.ScanOpts;
 
 node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
@@ -930,6 +931,43 @@ pub fn zpopmax(self: *Connection, key: []const u8, count: usize) !iterator.Membe
     return .init(try self.query("ZPOPMAX", &.{ key, protocol.formatInt(&count_buf, count) }));
 }
 
+// --- Scan commands ---
+
+/// SCAN cursor [MATCH pattern] [COUNT count] - Iterate over one page of the
+/// keys in the database. Start with cursor 0 and pass the page's `cursor`
+/// to the next call, until it's 0.
+///
+/// The page holds the connection until `deinit`.
+pub fn scan(self: *Connection, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
+    var args_buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    return .init(try self.query("SCAN", protocol.scanArgs(&args_buf, &num_bufs, null, cursor, opts)));
+}
+
+/// HSCAN key cursor [MATCH pattern] [COUNT count] - Iterate over one page of the fields and values of a
+/// hash. See `scan`.
+pub fn hscan(self: *Connection, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.FieldValueScanPage {
+    var args_buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    return .init(try self.query("HSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+}
+
+/// SSCAN key cursor [MATCH pattern] [COUNT count] - Iterate over one page of the members of a set. See
+/// `scan`.
+pub fn sscan(self: *Connection, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
+    var args_buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    return .init(try self.query("SSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+}
+
+/// ZSCAN key cursor [MATCH pattern] [COUNT count] - Iterate over one page of the members and scores of a
+/// sorted set. See `scan`.
+pub fn zscan(self: *Connection, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.MemberScoreScanPage {
+    var args_buf: [6][]const u8 = undefined;
+    var num_bufs: [2][20]u8 = undefined;
+    return .init(try self.query("ZSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+}
+
 // --- Server commands ---
 
 /// PING - Ping the server
@@ -1622,6 +1660,71 @@ test "string commands" {
     try conn.set("str_c", "z", .{ .at = .zero });
     try std.testing.expectEqual(0, try conn.exists(&.{"str_c"}));
     try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .in = .zero }));
+}
+
+test "scan commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    // Enough keys to need several pages with a small COUNT.
+    var name_buf: [32]u8 = undefined;
+    for (0..50) |i| {
+        try conn.set(try std.fmt.bufPrint(&name_buf, "scan_key:{d}", .{i}), "x", .none);
+    }
+    var seen: [50]bool = @splat(false);
+    var cursor: u64 = 0;
+    var pages: usize = 0;
+    while (true) : (pages += 1) {
+        var page = try conn.scan(cursor, .{ .match = "scan_key:*", .count = 10 });
+        defer page.deinit();
+        while (try page.next()) |key| {
+            try std.testing.expect(std.mem.startsWith(u8, key, "scan_key:"));
+            seen[try std.fmt.parseInt(usize, key["scan_key:".len..], 10)] = true;
+        }
+        cursor = page.cursor;
+        if (cursor == 0) break;
+    }
+    for (seen) |s| try std.testing.expect(s);
+    try std.testing.expect(pages > 1);
+    for (0..50) |i| _ = try conn.del(&.{try std.fmt.bufPrint(&name_buf, "scan_key:{d}", .{i})});
+
+    _ = try conn.del(&.{ "scan_hash", "scan_set", "scan_zset" });
+    _ = try conn.hset("scan_hash", "f", "v");
+    _ = try conn.sadd("scan_set", &.{ "a", "b" });
+    _ = try conn.zadd("scan_zset", &.{.{ .member = "m", .score = 2.5 }});
+    {
+        var page = try conn.hscan("scan_hash", 0, .{});
+        defer page.deinit();
+        try std.testing.expectEqual(0, page.cursor);
+        const pair = (try page.next()).?;
+        try std.testing.expectEqualStrings("f", pair.field);
+        try std.testing.expectEqualStrings("v", pair.value);
+        try std.testing.expectEqual(null, try page.next());
+    }
+    {
+        var page = try conn.sscan("scan_set", 0, .{ .match = "a" });
+        defer page.deinit();
+        try std.testing.expectEqualStrings("a", (try page.next()).?);
+        try std.testing.expectEqual(null, try page.next());
+    }
+    {
+        var page = try conn.zscan("scan_zset", 0, .{});
+        defer page.deinit();
+        const pair = (try page.nextAlloc(std.testing.allocator)).?;
+        defer std.testing.allocator.free(pair.member);
+        try std.testing.expectEqualStrings("m", pair.member);
+        try std.testing.expectEqual(2.5, pair.score);
+    }
+    {
+        var page = try conn.sscan("scan_missing", 0, .{});
+        defer page.deinit();
+        try std.testing.expectEqual(0, page.cursor);
+        try std.testing.expectEqual(null, try page.next());
+    }
+    try std.testing.expectError(error.RedisError, conn.sscan("scan_hash", 0, .{}));
+    try std.testing.expectError(error.RedisError, conn.scan(0, .{ .count = 0 }));
+    try conn.ping();
 }
 
 test "sorted sets" {
