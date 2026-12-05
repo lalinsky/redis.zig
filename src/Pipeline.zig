@@ -158,7 +158,7 @@ pub fn getdel(self: *Pipeline, key: []const u8) !void {
 }
 
 /// The new value is returned as a string, `Result.bulk_string`.
-pub fn incrByFloat(self: *Pipeline, key: []const u8, delta: f64) !void {
+pub fn incrbyfloat(self: *Pipeline, key: []const u8, delta: f64) !void {
     var delta_buf: [32]u8 = undefined;
     try self.queue(&.{ "INCRBYFLOAT", key, protocol.formatFloat(&delta_buf, delta) }, .bulk_string);
 }
@@ -175,7 +175,7 @@ pub fn incr(self: *Pipeline, key: []const u8) !void {
     try self.queue(&.{ "INCR", key }, .integer);
 }
 
-pub fn incrBy(self: *Pipeline, key: []const u8, delta: i64) !void {
+pub fn incrby(self: *Pipeline, key: []const u8, delta: i64) !void {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
     try self.queue(&.{ "INCRBY", key, delta_str }, .integer);
@@ -185,7 +185,7 @@ pub fn decr(self: *Pipeline, key: []const u8) !void {
     try self.queue(&.{ "DECR", key }, .integer);
 }
 
-pub fn decrBy(self: *Pipeline, key: []const u8, delta: i64) !void {
+pub fn decrby(self: *Pipeline, key: []const u8, delta: i64) !void {
     var delta_buf: [32]u8 = undefined;
     const delta_str = std.fmt.bufPrint(&delta_buf, "{d}", .{delta}) catch unreachable;
     try self.queue(&.{ "DECRBY", key, delta_str }, .integer);
@@ -222,7 +222,7 @@ pub fn pexpire(self: *Pipeline, key: []const u8, milliseconds: i64) !void {
     try self.queue(&.{ "PEXPIRE", key, protocol.formatInt(&ms_buf, milliseconds) }, .integer);
 }
 
-pub fn expireAt(self: *Pipeline, key: []const u8, unix_seconds: i64) !void {
+pub fn expireat(self: *Pipeline, key: []const u8, unix_seconds: i64) !void {
     var time_buf: [20]u8 = undefined;
     try self.queue(&.{ "EXPIREAT", key, protocol.formatInt(&time_buf, unix_seconds) }, .integer);
 }
@@ -239,7 +239,7 @@ pub fn rename(self: *Pipeline, key: []const u8, new_key: []const u8) !void {
     try self.queue(&.{ "RENAME", key, new_key }, .simple_string);
 }
 
-pub fn renameNx(self: *Pipeline, key: []const u8, new_key: []const u8) !void {
+pub fn renamenx(self: *Pipeline, key: []const u8, new_key: []const u8) !void {
     try self.queue(&.{ "RENAMENX", key, new_key }, .integer);
 }
 
@@ -378,11 +378,11 @@ pub fn ping(self: *Pipeline) !void {
     try self.queue(&.{"PING"}, .simple_string);
 }
 
-pub fn flushDB(self: *Pipeline) !void {
+pub fn flushdb(self: *Pipeline) !void {
     try self.queue(&.{"FLUSHDB"}, .simple_string);
 }
 
-pub fn dbSize(self: *Pipeline) !void {
+pub fn dbsize(self: *Pipeline) !void {
     try self.queue(&.{"DBSIZE"}, .integer);
 }
 
@@ -573,9 +573,9 @@ test "pipeline key and set commands" {
     try pipe.pexpire("pipe_keys_a", 60_000);
     try pipe.persist("pipe_keys_a");
     try pipe.pttl("pipe_keys_a");
-    try pipe.expireAt("pipe_keys_a", 4_000_000_000);
+    try pipe.expireat("pipe_keys_a", 4_000_000_000);
     try pipe.rename("pipe_keys_a", "pipe_keys_b");
-    try pipe.renameNx("pipe_keys_b", "pipe_keys_a");
+    try pipe.renamenx("pipe_keys_b", "pipe_keys_a");
     try pipe.sadd("pipe_set", &.{ "x", "y" });
     try pipe.srem("pipe_set", &.{"y"});
     try pipe.scard("pipe_set");
@@ -613,7 +613,7 @@ test "pipeline string commands" {
     try pipe.append("pipe_str_a", "c");
     try pipe.strlen("pipe_str_a");
     try pipe.getdel("pipe_str_b");
-    try pipe.incrByFloat("pipe_str_float", 0.5);
+    try pipe.incrbyfloat("pipe_str_float", 0.5);
     try pipe.hsetnx("pipe_str_hash", "f", "1");
     try pipe.hincrbyfloat("pipe_str_hash", "f", 0.5);
     try pipe.setnx("pipe_str_a", "x", .none);

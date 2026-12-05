@@ -48,12 +48,17 @@ pub fn main(init: std.process.Init) !void {
 
     // Increment a counter
     try client.set("counter", "0", .none);
-    const val = try client.incrBy("counter", 5);
+    const val = try client.incrby("counter", 5);
     std.debug.print("Counter: {d}\n", .{val});
 }
 ```
 
 ## API
+
+Commands are named after the Redis commands, in lowercase (`hgetall`,
+`incrbyfloat`, `hsetnx`). `setnx`, `setxx` and `setget` are SET with the NX,
+XX or GET option. `Alloc`, `Buf` and `Count` suffixes mark variants of the
+same command, and `keyType` stands for TYPE, a keyword in Zig.
 
 ### Memory
 
@@ -119,20 +124,20 @@ buffer.
 - `append(key, value)` - Append a value to a key
 - `strlen(key)` - Get the length of the value of a key
 - `incr(key)` - Increment the integer value of a key by one
-- `incrBy(key, delta)` - Increment the integer value by amount
+- `incrby(key, delta)` - Increment the integer value by amount
 - `decr(key)` - Decrement the integer value of a key by one
-- `decrBy(key, delta)` - Decrement the integer value by amount
-- `incrByFloat(key, delta)` - Increment the float value of a key
+- `decrby(key, delta)` - Decrement the integer value by amount
+- `incrbyfloat(key, delta)` - Increment the float value of a key
 
 ### Key Commands
 
 - `del(keys)`, `unlink(keys)` - Delete keys (`unlink` frees their memory in the background)
 - `exists(keys)` - Count how many of the keys exist
 - `expire(key, seconds)`, `pexpire(key, milliseconds)` - Set a timeout on a key
-- `expireAt(key, unix_seconds)` - Set the time at which a key expires
+- `expireat(key, unix_seconds)` - Set the time at which a key expires
 - `persist(key)` - Remove the timeout of a key
 - `ttl(key)`, `pttl(key)` - Get the time to live of a key in seconds or milliseconds
-- `rename(key, new_key)`, `renameNx(key, new_key)` - Rename a key
+- `rename(key, new_key)`, `renamenx(key, new_key)` - Rename a key
 - `keyType(key)` - Get the type of the value stored at a key, as `redis.KeyType`
 
 ### Hash Commands
@@ -252,9 +257,9 @@ commands then return `error.ConnectionBroken`; close it and connect again.
 
 ### Server Commands
 
-- `ping(message)` - Ping the server
-- `flushDB()` - Remove all keys from the current database
-- `dbSize()` - Return the number of keys in the current database
+- `ping()` - Ping the server
+- `flushdb()` - Remove all keys from the current database
+- `dbsize()` - Return the number of keys in the current database
 
 ## Installation
 

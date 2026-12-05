@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Counters
     try client.set("counter", "0", .none);
-    _ = try client.incrBy("counter", 5);
+    _ = try client.incrby("counter", 5);
     // Small values can also be read into a stack buffer
     var buf: [32]u8 = undefined;
     const val = try client.getBuf(&buf, "counter");
