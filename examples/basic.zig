@@ -17,9 +17,12 @@ pub fn main(init: std.process.Init) !void {
     try client.set("hello", "world", .{});
     std.debug.print("SET hello = world\n", .{});
 
+    // Values are allocated from the allocator you pass in
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+
     // Get
-    var buf: [1024]u8 = undefined;
-    if (try client.get("hello", &buf)) |value| {
+    if (try client.get(arena.allocator(), "hello")) |value| {
         std.debug.print("GET hello = {s}\n", .{value});
     } else {
         std.debug.print("GET hello = (not found)\n", .{});
@@ -29,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     try client.set("test", "value123", .{ .ex = 60 });
     std.debug.print("SET test = value123 (ex=60)\n", .{});
 
-    if (try client.get("test", &buf)) |value| {
+    if (try client.get(arena.allocator(), "test")) |value| {
         const ttl = try client.ttl("test");
         std.debug.print("GET test = {s} (ttl={d}s)\n", .{ value, ttl });
     }
@@ -38,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
     const deleted = try client.del(&.{"hello"});
     std.debug.print("DEL hello (deleted={d})\n", .{deleted});
 
-    if (try client.get("hello", &buf)) |value| {
+    if (try client.get(arena.allocator(), "hello")) |value| {
         std.debug.print("GET hello = {s}\n", .{value});
     } else {
         std.debug.print("GET hello = (not found)\n", .{});
@@ -47,7 +50,9 @@ pub fn main(init: std.process.Init) !void {
     // Counters
     try client.set("counter", "0", .{});
     _ = try client.incrBy("counter", 5);
-    const val = try client.get("counter", &buf);
+    // Small values can also be read into a stack buffer
+    var buf: [32]u8 = undefined;
+    const val = try client.getBuf(&buf, "counter");
     std.debug.print("Counter value: {s}\n", .{val.?});
 
     std.debug.print("\nDone!\n", .{});
