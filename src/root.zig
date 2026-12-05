@@ -28,6 +28,9 @@ pub const StringScanPage = @import("iterator.zig").StringScanPage;
 pub const FieldValueScanPage = @import("iterator.zig").FieldValueScanPage;
 pub const MemberScoreScanPage = @import("iterator.zig").MemberScoreScanPage;
 pub const ScanOpts = Connection.ScanOpts;
+pub const ListEnd = Connection.ListEnd;
+pub const InsertPosition = Connection.InsertPosition;
+pub const CopyOpts = Connection.CopyOpts;
 
 /// Connect to a single Redis server with default options.
 pub fn connect(gpa: Allocator, io: std.Io, server: []const u8) !Client {

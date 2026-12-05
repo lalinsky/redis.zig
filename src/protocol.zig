@@ -109,11 +109,11 @@ pub fn pairArgs(buf: [][]const u8, name: []const u8, pairs: []const KeyValue) er
     return buf[0 .. 1 + 2 * pairs.len];
 }
 
-/// When a key set by SET expires.
+/// When a key set by SET or read by GETEX expires.
 pub const Expiry = union(enum) {
-    /// No timeout. SET removes an existing one.
+    /// No timeout. An existing one is removed (GETEX sends PERSIST).
     none,
-    /// Keep the key's existing timeout (KEEPTTL).
+    /// Keep the key's existing timeout (KEEPTTL for SET).
     keep_ttl,
     /// Expire after a duration. Sent as EX if it's whole seconds, otherwise
     /// as PX, rounded up to milliseconds. Redis rejects one that isn't
@@ -142,15 +142,66 @@ pub fn setArgs(buf: *[7][]const u8, num_buf: *[32]u8, key: []const u8, value: []
             len += 2;
         },
         .at => |timestamp| {
-            // Redis rejects times at or before the epoch, so send the
-            // earliest time it accepts, which also deletes the key.
-            buf[len..][0..2].* = expiryArgs(num_buf, "EXAT", "PXAT", @max(timestamp.nanoseconds, 1));
+            buf[len..][0..2].* = atArgs(num_buf, timestamp);
             len += 2;
         },
     }
     @memcpy(buf[len..][0..extra.len], extra);
     return buf[0 .. len + extra.len];
 }
+
+/// Build the arguments of GETEX after its name in `buf`.
+pub fn getexArgs(buf: *[3][]const u8, num_buf: *[32]u8, key: []const u8, expiry: Expiry) []const []const u8 {
+    buf[0] = key;
+    switch (expiry) {
+        .none => {
+            buf[1] = "PERSIST";
+            return buf[0..2];
+        },
+        .keep_ttl => return buf[0..1],
+        .in => |duration| buf[1..3].* = expiryArgs(num_buf, "EX", "PX", duration.nanoseconds),
+        .at => |timestamp| buf[1..3].* = atArgs(num_buf, timestamp),
+    }
+    return buf[0..3];
+}
+
+/// EXAT or PXAT. Redis rejects times at or before the epoch, so those are
+/// sent as the earliest time it accepts, which also deletes the key.
+fn atArgs(buf: *[32]u8, timestamp: std.Io.Timestamp) [2][]const u8 {
+    return expiryArgs(buf, "EXAT", "PXAT", @max(timestamp.nanoseconds, 1));
+}
+
+/// Options of COPY.
+pub const CopyOpts = struct {
+    /// Overwrite the destination if it exists.
+    replace: bool = false,
+};
+
+/// An end of a list, for LMOVE.
+pub const ListEnd = enum {
+    left,
+    right,
+
+    pub fn arg(end: ListEnd) []const u8 {
+        return switch (end) {
+            .left => "LEFT",
+            .right => "RIGHT",
+        };
+    }
+};
+
+/// Where LINSERT puts the element, relative to the pivot.
+pub const InsertPosition = enum {
+    before,
+    after,
+
+    pub fn arg(position: InsertPosition) []const u8 {
+        return switch (position) {
+            .before => "BEFORE",
+            .after => "AFTER",
+        };
+    }
+};
 
 /// The option and value of a time in nanoseconds: whole seconds if exact,
 /// otherwise milliseconds rounded up.
@@ -228,30 +279,38 @@ fn writeBulkString(writer: *Writer, value: []const u8) Writer.Error!void {
 // which is not the value. On an error, the caller's `Reply.deinit` skips
 // whatever is left of the reply.
 
-/// Fail with `error.UnexpectedType` if the next value is a status reply,
-/// consuming it.
-fn rejectStatus(reply: *Reply) Reply.Error!void {
-    if (try reply.peekKind() == .simple_string) {
-        _ = try reply.readStatus();
-        return error.UnexpectedType;
+/// Check the type of a string reply: a status is `UnexpectedType`, and a nil
+/// array, which blocking commands such as BLMOVE reply on timeout in place
+/// of a nil string, returns true. Anything else is left to be read.
+fn readNilOrRejectStatus(reply: *Reply) Reply.Error!bool {
+    switch (try reply.peekKind()) {
+        .simple_string => {
+            _ = try reply.readStatus();
+            return error.UnexpectedType;
+        },
+        .array => {
+            if (try reply.readArray() != null) return error.UnexpectedType;
+            return true;
+        },
+        else => return false,
     }
 }
 
 /// A bulk string, borrowed until the next call on `reply`, or null for nil.
 pub fn readBulk(reply: *Reply) Reply.Error!?[]const u8 {
-    try rejectStatus(reply);
+    if (try readNilOrRejectStatus(reply)) return null;
     return reply.readString();
 }
 
 /// A bulk string, copied into memory from `allocator`, or null for nil.
 pub fn readBulkAlloc(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})!?[]u8 {
-    try rejectStatus(reply);
+    if (try readNilOrRejectStatus(reply)) return null;
     return reply.readStringAlloc(allocator);
 }
 
 /// A bulk string, copied into `buf`, or null for nil.
 pub fn readBulkBuf(reply: *Reply, buf: []u8) Reply.Error!?[]u8 {
-    try rejectStatus(reply);
+    if (try readNilOrRejectStatus(reply)) return null;
     return reply.readStringBuf(buf);
 }
 
@@ -395,6 +454,21 @@ test "scanArgs" {
     );
 }
 
+test "getexArgs" {
+    var buf: [3][]const u8 = undefined;
+    var num_buf: [32]u8 = undefined;
+    const check = struct {
+        fn check(expected: []const []const u8, actual: []const []const u8) !void {
+            try std.testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
+        }
+    }.check;
+    try check(&.{ "k", "PERSIST" }, getexArgs(&buf, &num_buf, "k", .none));
+    try check(&.{"k"}, getexArgs(&buf, &num_buf, "k", .keep_ttl));
+    try check(&.{ "k", "PX", "1500" }, getexArgs(&buf, &num_buf, "k", .{ .in = .fromMilliseconds(1500) }));
+    try check(&.{ "k", "PXAT", "1" }, getexArgs(&buf, &num_buf, "k", .{ .at = .zero }));
+}
+
 test "formatFloat" {
     var buf: [32]u8 = undefined;
     for ([_]f64{ 1.5, 0.1, -3, 1e-7, -1.2345678901234567e-300, std.math.floatMax(f64), -std.math.floatMax(f64), std.math.floatMin(f64), std.math.floatTrueMin(f64) }) |x| {
@@ -440,6 +514,20 @@ test "formatTimeout" {
     try std.testing.expectEqualStrings("0.002", formatTimeout(&buf, .fromNanoseconds(1_000_001)));
     try std.testing.expectEqualStrings("0.001", formatTimeout(&buf, .fromSeconds(-1)));
     _ = formatTimeout(&buf, .{ .nanoseconds = std.math.maxInt(i96) });
+}
+
+test "a nil array is a null string" {
+    var reader: std.Io.Reader = .fixed("*-1\r\n*-1\r\n*1\r\n$1\r\na\r\n:7\r\n");
+    var reply = Reply.init(&reader);
+    try std.testing.expectEqual(null, try readBulk(&reply));
+    reply = Reply.init(&reader);
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqual(null, try readBulkBuf(&reply, &buf));
+    reply = Reply.init(&reader);
+    try std.testing.expectError(error.UnexpectedType, readBulkAlloc(&reply, std.testing.allocator));
+    try reply.finish();
+    reply = Reply.init(&reader);
+    try std.testing.expectEqual(7, try reply.readInteger());
 }
 
 test "readKeyType" {
