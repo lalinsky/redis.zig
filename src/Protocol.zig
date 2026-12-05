@@ -8,6 +8,9 @@
 //! - Arrays: *2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n
 //!
 //! Commands are sent as arrays of bulk strings.
+//!
+//! If a reader fails with a resumable error (see `isResumable`), it has
+//! consumed the whole reply, so the connection can be used for the next one.
 
 const std = @import("std");
 
@@ -25,11 +28,11 @@ pub const Error = error{
     ValueTooLarge,
 } || std.Io.Reader.Error || std.Io.Reader.DelimiterError || std.Io.Writer.Error;
 
-/// Returns true if the error is a protocol-level error where the connection
-/// is still valid and can be reused.
+/// Returns true if the error leaves the connection usable: the whole reply
+/// was consumed, so the next reply can be read.
 pub fn isResumable(err: anyerror) bool {
     return switch (err) {
-        error.RedisError => true,
+        error.RedisError, error.OutOfMemory => true,
         else => false,
     };
 }
@@ -98,6 +101,49 @@ fn consumeCRLF(self: Protocol) Error!void {
     if (crlf[0] != '\r' or crlf[1] != '\n') return error.ProtocolError;
 }
 
+/// Read and discard one complete RESP value.
+pub fn skipValue(self: Protocol) Error!void {
+    const resp = try self.readResponseLine();
+    switch (resp.type_byte) {
+        '+', '-', ':' => {},
+        '$' => {
+            const len = try std.fmt.parseInt(i64, resp.data, 10);
+            if (len == -1) return;
+            if (len < 0) return error.ProtocolError;
+            try self.reader.discardAll(@as(usize, @intCast(len)) + 2);
+        },
+        '*' => {
+            const len = try std.fmt.parseInt(i64, resp.data, 10);
+            if (len == -1) return;
+            if (len < 0) return error.ProtocolError;
+            try self.skipValues(@intCast(len));
+        },
+        else => return error.ProtocolError,
+    }
+}
+
+/// Read and discard `count` complete RESP values.
+fn skipValues(self: Protocol, count: usize) Error!void {
+    for (0..count) |_| try self.skipValue();
+}
+
+/// Called when reading an array element failed. If the error is resumable,
+/// the failed element was consumed, so skip the `remaining` elements after it
+/// to keep the connection usable.
+fn abortArray(self: Protocol, err: (Error || error{OutOfMemory}), remaining: usize) (Error || error{OutOfMemory}) {
+    if (isResumable(err)) self.skipValues(remaining) catch |skip_err| return skip_err;
+    return err;
+}
+
+/// Allocate a buffer for a bulk string body of the given size. If the
+/// allocation fails, the body is discarded before returning the error.
+fn allocBulkString(self: Protocol, allocator: std.mem.Allocator, size: usize) (Error || error{OutOfMemory})![]u8 {
+    return allocator.alloc(u8, size) catch |err| {
+        try self.reader.discardAll(size + 2);
+        return err;
+    };
+}
+
 /// Read a RESP value. Caller owns returned memory.
 pub fn readValue(self: Protocol, allocator: std.mem.Allocator) (Error || error{OutOfMemory})!Value {
     const line = try self.reader.takeDelimiterInclusive('\n');
@@ -122,7 +168,7 @@ fn readBulkString(self: Protocol, allocator: std.mem.Allocator, len_str: []const
     if (len < 0) return error.ProtocolError;
 
     const size: usize = @intCast(len);
-    const buf = try allocator.alloc(u8, size);
+    const buf = try self.allocBulkString(allocator, size);
     errdefer allocator.free(buf);
 
     try self.reader.readSliceAll(buf);
@@ -137,7 +183,7 @@ fn readArray(self: Protocol, allocator: std.mem.Allocator, len_str: []const u8) 
     if (len < 0) return error.ProtocolError;
 
     const size: usize = @intCast(len);
-    const arr = try allocator.alloc(Value, size);
+    const arr = allocator.alloc(Value, size) catch |err| return self.abortArray(err, size);
     var initialized: usize = 0;
     errdefer {
         for (arr[0..initialized]) |elem| {
@@ -147,7 +193,7 @@ fn readArray(self: Protocol, allocator: std.mem.Allocator, len_str: []const u8) 
     }
 
     for (arr) |*elem| {
-        elem.* = try self.readValue(allocator);
+        elem.* = self.readValue(allocator) catch |err| return self.abortArray(err, size - initialized - 1);
         initialized += 1;
     }
 
@@ -226,7 +272,7 @@ pub fn readBulkStringResponseAlloc(self: Protocol, allocator: std.mem.Allocator)
         if (len < 0) return error.ProtocolError;
 
         const size: usize = @intCast(len);
-        const result = try allocator.alloc(u8, size);
+        const result = try self.allocBulkString(allocator, size);
         errdefer allocator.free(result);
 
         try self.reader.readSliceAll(result);
@@ -299,14 +345,15 @@ pub fn readBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator) (E
     if (len < 0) return error.ProtocolError;
     if (len == 0) return try allocator.alloc([]u8, 0);
     const size: usize = @intCast(len);
-    const result = try allocator.alloc([]u8, size);
+    const result = allocator.alloc([]u8, size) catch |err| return self.abortArray(err, size);
     var init: usize = 0;
     errdefer {
         for (result[0..init]) |s| allocator.free(s);
         allocator.free(result);
     }
     for (result) |*item| {
-        item.* = (try self.readBulkStringResponseAlloc(allocator)) orelse return error.ProtocolError;
+        const value = self.readBulkStringResponseAlloc(allocator) catch |err| return self.abortArray(err, size - init - 1);
+        item.* = value orelse return error.ProtocolError;
         init += 1;
     }
     return result;
@@ -321,14 +368,14 @@ pub fn readOptBulkStringArrayAlloc(self: Protocol, allocator: std.mem.Allocator)
     if (len < 0) return error.ProtocolError;
     if (len == 0) return try allocator.alloc(?[]u8, 0);
     const size: usize = @intCast(len);
-    const result = try allocator.alloc(?[]u8, size);
+    const result = allocator.alloc(?[]u8, size) catch |err| return self.abortArray(err, size);
     var init: usize = 0;
     errdefer {
         for (result[0..init]) |s| if (s) |str| allocator.free(str);
         allocator.free(result);
     }
     for (result) |*item| {
-        item.* = try self.readBulkStringResponseAlloc(allocator);
+        item.* = self.readBulkStringResponseAlloc(allocator) catch |err| return self.abortArray(err, size - init - 1);
         init += 1;
     }
     return result;
@@ -353,8 +400,9 @@ pub fn readFieldPairsAlloc(self: Protocol, allocator: std.mem.Allocator) (Error 
     if (resp.type_byte != '*') return error.UnexpectedType;
     const total_len = try std.fmt.parseInt(i64, resp.data, 10);
     if (total_len < 0 or @mod(total_len, 2) != 0) return error.ProtocolError;
-    const pair_count: usize = @intCast(@divExact(total_len, 2));
-    const pairs = try allocator.alloc(FieldValue, pair_count);
+    const total: usize = @intCast(total_len);
+    const pair_count = total / 2;
+    const pairs = allocator.alloc(FieldValue, pair_count) catch |err| return self.abortArray(err, total);
     var init: usize = 0;
     errdefer {
         for (pairs[0..init]) |fv| {
@@ -364,11 +412,14 @@ pub fn readFieldPairsAlloc(self: Protocol, allocator: std.mem.Allocator) (Error 
         allocator.free(pairs);
     }
     for (pairs) |*fv| {
-        const field = (try self.readBulkStringResponseAlloc(allocator)) orelse return error.ProtocolError;
-        errdefer allocator.free(field);
-        const value = (try self.readBulkStringResponseAlloc(allocator)) orelse return error.ProtocolError;
-        errdefer allocator.free(value);
-        fv.* = .{ .field = field, .value = value };
+        const field = self.readBulkStringResponseAlloc(allocator) catch |err| return self.abortArray(err, total - 2 * init - 1);
+        errdefer if (field) |s| allocator.free(s);
+        const value = self.readBulkStringResponseAlloc(allocator) catch |err| return self.abortArray(err, total - 2 * init - 2);
+        errdefer if (value) |s| allocator.free(s);
+        fv.* = .{
+            .field = field orelse return error.ProtocolError,
+            .value = value orelse return error.ProtocolError,
+        };
         init += 1;
     }
     return pairs;
@@ -398,4 +449,80 @@ test "readValue" {
     try std.testing.expectEqual(2, nested.len);
     try std.testing.expectEqual(null, try nested[0].asBulkString());
     try std.testing.expectEqual(0, (try nested[1].asArray()).len);
+}
+
+fn testProtocol(reader: *std.Io.Reader) Protocol {
+    const S = struct {
+        var writer: std.Io.Writer = .failing;
+    };
+    return .{ .reader = reader, .writer = &S.writer };
+}
+
+test "error inside array consumes the whole reply" {
+    var reader: std.Io.Reader = .fixed("*3\r\n$1\r\na\r\n-ERR boom\r\n$1\r\nb\r\n:7\r\n");
+    const protocol = testProtocol(&reader);
+
+    try std.testing.expectError(error.RedisError, protocol.readOptBulkStringArrayAlloc(std.testing.allocator));
+    try std.testing.expectEqual(7, try protocol.readIntegerResponse());
+}
+
+/// Fail each allocation in turn and check that the reply is always fully
+/// consumed, so the next reply (`:7`) can still be read, and nothing leaks.
+fn expectOutOfMemoryConsumesReply(
+    comptime data: []const u8,
+    comptime readFn: anytype,
+    comptime freeFn: anytype,
+) !void {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var reader: std.Io.Reader = .fixed(data ++ ":7\r\n");
+        const protocol = testProtocol(&reader);
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        const allocator = failing.allocator();
+
+        if (readFn(protocol, allocator)) |result| {
+            freeFn(allocator, result);
+            try std.testing.expectEqual(7, try protocol.readIntegerResponse());
+            // No allocation failed, so every failure point has been tested.
+            try std.testing.expect(fail_index > 0);
+            return;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(7, try protocol.readIntegerResponse());
+        }
+    }
+}
+
+test "out of memory consumes the whole reply" {
+    try expectOutOfMemoryConsumesReply("$5\r\nhello\r\n", readBulkStringResponseAlloc, struct {
+        fn free(allocator: std.mem.Allocator, s: ?[]u8) void {
+            if (s) |str| allocator.free(str);
+        }
+    }.free);
+
+    try expectOutOfMemoryConsumesReply("*3\r\n$3\r\nfoo\r\n$-1\r\n$3\r\nbar\r\n", readOptBulkStringArrayAlloc, struct {
+        fn free(allocator: std.mem.Allocator, items: []?[]u8) void {
+            for (items) |item| if (item) |s| allocator.free(s);
+            allocator.free(items);
+        }
+    }.free);
+
+    try expectOutOfMemoryConsumesReply("*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n", readBulkStringArrayAlloc, struct {
+        fn free(allocator: std.mem.Allocator, items: [][]u8) void {
+            for (items) |item| allocator.free(item);
+            allocator.free(items);
+        }
+    }.free);
+
+    try expectOutOfMemoryConsumesReply("*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n", readFieldPairsAlloc, struct {
+        fn free(allocator: std.mem.Allocator, pairs: []FieldValue) void {
+            for (pairs) |fv| {
+                allocator.free(fv.field);
+                allocator.free(fv.value);
+            }
+            allocator.free(pairs);
+        }
+    }.free);
+
+    try expectOutOfMemoryConsumesReply("*3\r\n+OK\r\n*2\r\n$3\r\nfoo\r\n-ERR x\r\n$3\r\nbar\r\n", readValue, freeValue);
 }
