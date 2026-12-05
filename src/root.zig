@@ -11,6 +11,7 @@ pub const Reply = @import("Reply.zig");
 pub const Expiry = Connection.Expiry;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
+pub const MemberScore = Connection.MemberScore;
 pub const Value = @import("protocol.zig").Value;
 pub const Borrowed = @import("borrowed.zig").Borrowed;
 pub const BorrowedString = @import("borrowed.zig").BorrowedString;
@@ -21,6 +22,7 @@ pub const Iterator = @import("iterator.zig").Iterator;
 pub const StringIterator = @import("iterator.zig").StringIterator;
 pub const NullableStringIterator = @import("iterator.zig").NullableStringIterator;
 pub const FieldValueIterator = @import("iterator.zig").FieldValueIterator;
+pub const MemberScoreIterator = @import("iterator.zig").MemberScoreIterator;
 
 /// Connect to a single Redis server with default options.
 pub fn connect(gpa: Allocator, io: std.Io, server: []const u8) !Client {

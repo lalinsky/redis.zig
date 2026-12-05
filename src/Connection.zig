@@ -13,6 +13,7 @@ const Connection = @This();
 pub const max_keys = 64;
 
 pub const FieldValue = protocol.FieldValue;
+pub const MemberScore = protocol.MemberScore;
 pub const KeyValue = protocol.KeyValue;
 pub const KeyType = protocol.KeyType;
 pub const Expiry = protocol.Expiry;
@@ -807,6 +808,128 @@ pub fn spopBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
     return self.command(&.{ "SPOP", key }, protocol.readBulkBuf, .{buf});
 }
 
+// --- Sorted set commands ---
+
+/// ZADD key score member [score member ...] - Add members to a sorted set,
+/// or update their scores. Returns how many were new.
+pub fn zadd(self: *Connection, key: []const u8, members: []const MemberScore) !i64 {
+    var args_buf: [2 + 2 * max_keys][]const u8 = undefined;
+    var score_bufs: [max_keys][32]u8 = undefined;
+    return self.command(try protocol.zaddArgs(&args_buf, &score_bufs, key, members), Reply.readInteger, .{});
+}
+
+/// ZREM key member [member ...] - Remove members from a sorted set, returns
+/// how many were removed
+pub fn zrem(self: *Connection, key: []const u8, members: []const []const u8) !i64 {
+    return self.keyListCommand("ZREM", key, members);
+}
+
+/// ZSCORE key member - Get the score of a member, null if it isn't in the
+/// sorted set
+pub fn zscore(self: *Connection, key: []const u8, member: []const u8) !?f64 {
+    return self.command(&.{ "ZSCORE", key, member }, protocol.readFloatOrNull, .{});
+}
+
+/// ZINCRBY key increment member - Increment the score of a member, adding
+/// it if needed. Returns the new score.
+pub fn zincrby(self: *Connection, key: []const u8, member: []const u8, delta: f64) !f64 {
+    var delta_buf: [32]u8 = undefined;
+    return self.command(&.{ "ZINCRBY", key, protocol.formatFloat(&delta_buf, delta), member }, protocol.readFloat, .{});
+}
+
+/// ZCARD key - Get the number of members of a sorted set
+pub fn zcard(self: *Connection, key: []const u8) !i64 {
+    return self.command(&.{ "ZCARD", key }, Reply.readInteger, .{});
+}
+
+/// ZCOUNT key min max - Count the members with a score between `min` and
+/// `max`, inclusive. Use `std.math.inf(f64)` for an open end.
+pub fn zcount(self: *Connection, key: []const u8, min: f64, max: f64) !i64 {
+    var min_buf: [32]u8 = undefined;
+    var max_buf: [32]u8 = undefined;
+    return self.command(&.{ "ZCOUNT", key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max) }, Reply.readInteger, .{});
+}
+
+/// ZRANK key member - Get the index of a member, ordered from the lowest
+/// score, null if it isn't in the sorted set
+pub fn zrank(self: *Connection, key: []const u8, member: []const u8) !?i64 {
+    return self.command(&.{ "ZRANK", key, member }, protocol.readIntegerOrNull, .{});
+}
+
+/// ZREVRANK key member - Get the index of a member, ordered from the
+/// highest score, null if it isn't in the sorted set
+pub fn zrevrank(self: *Connection, key: []const u8, member: []const u8) !?i64 {
+    return self.command(&.{ "ZREVRANK", key, member }, protocol.readIntegerOrNull, .{});
+}
+
+/// ZRANGE key start stop - Iterate over the members from index `start` to
+/// `stop`, inclusive, ordered from the lowest score. Negative indexes count
+/// from the end.
+///
+/// The iterator holds the connection until `deinit`.
+pub fn zrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.query("ZRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+}
+
+/// ZRANGE key start stop WITHSCORES - Like `zrange`, with the scores
+pub fn zrangeWithScores(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.query("ZRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+}
+
+/// ZREVRANGE key start stop - Like `zrange`, ordered from the highest score
+pub fn zrevrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.query("ZREVRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+}
+
+/// ZREVRANGE key start stop WITHSCORES - Like `zrevrange`, with the scores
+pub fn zrevrangeWithScores(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.query("ZREVRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+}
+
+/// ZRANGEBYSCORE key min max - Iterate over the members with a score
+/// between `min` and `max`, inclusive, ordered from the lowest score
+///
+/// The iterator holds the connection until `deinit`.
+pub fn zrangebyscore(self: *Connection, key: []const u8, min: f64, max: f64) !iterator.StringIterator {
+    var min_buf: [32]u8 = undefined;
+    var max_buf: [32]u8 = undefined;
+    return .init(try self.query("ZRANGEBYSCORE", &.{ key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max) }));
+}
+
+/// ZRANGEBYSCORE key min max WITHSCORES - Like `zrangebyscore`, with the
+/// scores
+pub fn zrangebyscoreWithScores(self: *Connection, key: []const u8, min: f64, max: f64) !iterator.MemberScoreIterator {
+    var min_buf: [32]u8 = undefined;
+    var max_buf: [32]u8 = undefined;
+    return .init(try self.query("ZRANGEBYSCORE", &.{ key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max), "WITHSCORES" }));
+}
+
+/// ZPOPMIN key count - Remove and iterate over up to `count` members with
+/// the lowest scores
+///
+/// The iterator holds the connection until `deinit`. Like `lpop`, the
+/// members are removed before they're read, so any that aren't read are
+/// lost.
+pub fn zpopmin(self: *Connection, key: []const u8, count: usize) !iterator.MemberScoreIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.query("ZPOPMIN", &.{ key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// ZPOPMAX key count - Remove and iterate over up to `count` members with
+/// the highest scores. See `zpopmin`.
+pub fn zpopmax(self: *Connection, key: []const u8, count: usize) !iterator.MemberScoreIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.query("ZPOPMAX", &.{ key, protocol.formatInt(&count_buf, count) }));
+}
+
 // --- Server commands ---
 
 /// PING - Ping the server
@@ -1499,6 +1622,79 @@ test "string commands" {
     try conn.set("str_c", "z", .{ .at = .zero });
     try std.testing.expectEqual(0, try conn.exists(&.{"str_c"}));
     try std.testing.expectError(error.RedisError, conn.set("str_c", "w", .{ .in = .zero }));
+}
+
+test "sorted sets" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    const inf = std.math.inf(f64);
+
+    _ = try conn.del(&.{"zset"});
+    try std.testing.expectEqual(3, try conn.zadd("zset", &.{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2.5 },
+        .{ .member = "c", .score = -inf },
+    }));
+    try std.testing.expectEqual(0, try conn.zadd("zset", &.{.{ .member = "a", .score = 3 }}));
+    try std.testing.expectEqual(3, try conn.zcard("zset"));
+    try std.testing.expectEqual(3, try conn.zscore("zset", "a"));
+    try std.testing.expectEqual(-inf, try conn.zscore("zset", "c"));
+    try std.testing.expectEqual(null, try conn.zscore("zset", "missing"));
+    try std.testing.expectEqual(3.5, try conn.zincrby("zset", "a", 0.5));
+    try std.testing.expectEqual(1, try conn.zincrby("zset", "d", 1));
+    try std.testing.expectEqual(2, try conn.zcount("zset", 1, 3));
+    try std.testing.expectEqual(4, try conn.zcount("zset", -inf, inf));
+    try std.testing.expectEqual(0, try conn.zrank("zset", "c"));
+    try std.testing.expectEqual(0, try conn.zrevrank("zset", "a"));
+    try std.testing.expectEqual(null, try conn.zrank("zset", "missing"));
+
+    // c -inf, d 1, b 2.5, a 3.5
+    {
+        var it = try conn.zrange("zset", 0, -1);
+        defer it.deinit();
+        for ([_][]const u8{ "c", "d", "b", "a" }) |expected| {
+            try std.testing.expectEqualStrings(expected, (try it.next()).?);
+        }
+        try std.testing.expectEqual(null, try it.next());
+    }
+    {
+        var it = try conn.zrevrangeWithScores("zset", 0, 1);
+        defer it.deinit();
+        const first = (try it.next()).?;
+        try std.testing.expectEqualStrings("a", first.member);
+        try std.testing.expectEqual(3.5, first.score);
+        try std.testing.expectEqualStrings("b", (try it.next()).?.member);
+        try std.testing.expectEqual(null, try it.next());
+    }
+    {
+        var it = try conn.zrangebyscoreWithScores("zset", -inf, 2);
+        defer it.deinit();
+        const first = (try it.next()).?;
+        try std.testing.expectEqualStrings("c", first.member);
+        try std.testing.expectEqual(-inf, first.score);
+        try std.testing.expectEqualStrings("d", (try it.next()).?.member);
+        try std.testing.expectEqual(null, try it.next());
+    }
+    {
+        var it = try conn.zrangebyscore("zset", 2, inf);
+        defer it.deinit();
+        try std.testing.expectEqual(2, it.remaining());
+    }
+    {
+        var it = try conn.zpopmax("zset", 1);
+        defer it.deinit();
+        try std.testing.expectEqualStrings("a", (try it.next()).?.member);
+        try std.testing.expectEqual(null, try it.next());
+    }
+    {
+        var it = try conn.zpopmin("zset", 10);
+        defer it.deinit();
+        try std.testing.expectEqual(3, it.remaining());
+    }
+    try std.testing.expectEqual(0, try conn.zcard("zset"));
+    try std.testing.expectEqual(1, try conn.zadd("zset", &.{.{ .member = "x", .score = 0 }}));
+    try std.testing.expectEqual(1, try conn.zrem("zset", &.{ "x", "missing" }));
 }
 
 test "setnx, setxx and setget" {

@@ -19,6 +19,9 @@ const Reply = @import("Reply.zig");
 
 pub const FieldValue = struct { field: []const u8, value: []const u8 };
 
+/// A member of a sorted set and its score.
+pub const MemberScore = struct { member: []const u8, score: f64 };
+
 /// The type of the value stored at a key, as reported by TYPE.
 pub const KeyType = enum { none, string, list, set, zset, hash, stream, other };
 
@@ -226,10 +229,44 @@ pub fn readBulkBuf(reply: *Reply, buf: []u8) Reply.Error!?[]u8 {
 /// A float sent as a bulk string, such as the reply of INCRBYFLOAT. Redis
 /// computes in long double, so a value beyond the f64 range is `Overflow`.
 pub fn readFloat(reply: *Reply) Reply.Error!f64 {
-    const s = try readBulk(reply) orelse return error.UnexpectedType;
+    return parseFloat(try readBulk(reply) orelse return error.UnexpectedType);
+}
+
+/// A float that may be nil, such as the reply of ZSCORE.
+pub fn readFloatOrNull(reply: *Reply) Reply.Error!?f64 {
+    return try parseFloat(try readBulk(reply) orelse return null);
+}
+
+/// An integer that may be nil, such as the reply of ZRANK.
+pub fn readIntegerOrNull(reply: *Reply) Reply.Error!?i64 {
+    if (try reply.peekKind() == .bulk_string) {
+        if (try readBulk(reply) != null) return error.UnexpectedType;
+        return null;
+    }
+    return try reply.readInteger();
+}
+
+/// Parse a float sent by Redis. "inf" and "-inf" are infinite scores, but
+/// digits beyond the f64 range are `Overflow`.
+pub fn parseFloat(s: []const u8) Reply.Error!f64 {
+    if (std.mem.eql(u8, s, "inf") or std.mem.eql(u8, s, "+inf")) return std.math.inf(f64);
+    if (std.mem.eql(u8, s, "-inf")) return -std.math.inf(f64);
     const x = try std.fmt.parseFloat(f64, s);
     if (std.math.isInf(x)) return error.Overflow;
     return x;
+}
+
+/// Build the arguments of ZADD in `buf`, formatting the scores into
+/// `score_bufs`.
+pub fn zaddArgs(buf: [][]const u8, score_bufs: [][32]u8, key: []const u8, members: []const MemberScore) error{TooManyKeys}![]const []const u8 {
+    if (2 + 2 * members.len > buf.len or members.len > score_bufs.len) return error.TooManyKeys;
+    buf[0] = "ZADD";
+    buf[1] = key;
+    for (members, 0..) |m, i| {
+        buf[2 + 2 * i] = formatFloat(&score_bufs[i], m.score);
+        buf[3 + 2 * i] = m.member;
+    }
+    return buf[0 .. 2 + 2 * members.len];
 }
 
 /// A key and a value, both borrowed until the next call on `reply`, or null
@@ -320,6 +357,22 @@ test "formatFloat" {
     }
     const neg_zero = try std.fmt.parseFloat(f64, formatFloat(&buf, -0.0));
     try std.testing.expect(neg_zero == 0 and std.math.signbit(neg_zero));
+}
+
+test "parseFloat" {
+    try std.testing.expectEqual(std.math.inf(f64), try parseFloat("inf"));
+    try std.testing.expectEqual(-std.math.inf(f64), try parseFloat("-inf"));
+    try std.testing.expectEqual(2.5, try parseFloat("2.5"));
+    try std.testing.expectError(error.Overflow, parseFloat("1e309"));
+    try std.testing.expectError(error.InvalidCharacter, parseFloat("x"));
+}
+
+test "readIntegerOrNull" {
+    var reader: std.Io.Reader = .fixed(":3\r\n$-1\r\n");
+    var reply = Reply.init(&reader);
+    try std.testing.expectEqual(3, try readIntegerOrNull(&reply));
+    reply = Reply.init(&reader);
+    try std.testing.expectEqual(null, try readIntegerOrNull(&reply));
 }
 
 test "readFloat" {

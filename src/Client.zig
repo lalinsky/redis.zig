@@ -42,6 +42,7 @@ pub const Options = struct {
 pub const Expiry = Connection.Expiry;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
+pub const MemberScore = Connection.MemberScore;
 pub const KeyValue = Connection.KeyValue;
 pub const KeyType = Connection.KeyType;
 
@@ -606,6 +607,102 @@ pub fn spopAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
 
 pub fn spopBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
     return self.withConnection(Connection.spopBuf, .{ buf, key });
+}
+
+// --- Sorted set commands ---
+
+pub fn zadd(self: *Client, key: []const u8, members: []const MemberScore) !i64 {
+    return self.withConnection(Connection.zadd, .{ key, members });
+}
+
+pub fn zrem(self: *Client, key: []const u8, members: []const []const u8) !i64 {
+    return self.withConnection(Connection.zrem, .{ key, members });
+}
+
+pub fn zscore(self: *Client, key: []const u8, member: []const u8) !?f64 {
+    return self.withConnection(Connection.zscore, .{ key, member });
+}
+
+pub fn zincrby(self: *Client, key: []const u8, member: []const u8, delta: f64) !f64 {
+    return self.withConnection(Connection.zincrby, .{ key, member, delta });
+}
+
+pub fn zcard(self: *Client, key: []const u8) !i64 {
+    return self.withConnection(Connection.zcard, .{key});
+}
+
+pub fn zcount(self: *Client, key: []const u8, min: f64, max: f64) !i64 {
+    return self.withConnection(Connection.zcount, .{ key, min, max });
+}
+
+pub fn zrank(self: *Client, key: []const u8, member: []const u8) !?i64 {
+    return self.withConnection(Connection.zrank, .{ key, member });
+}
+
+pub fn zrevrank(self: *Client, key: []const u8, member: []const u8) !?i64 {
+    return self.withConnection(Connection.zrevrank, .{ key, member });
+}
+
+/// See `Connection.zrange`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn zrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("ZRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+}
+
+/// See `Connection.zrangeWithScores`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn zrangeWithScores(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("ZRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+}
+
+/// See `Connection.zrevrange`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn zrevrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("ZREVRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+}
+
+/// See `Connection.zrevrangeWithScores`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn zrevrangeWithScores(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
+    var start_buf: [20]u8 = undefined;
+    var stop_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("ZREVRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+}
+
+/// See `Connection.zrangebyscore`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn zrangebyscore(self: *Client, key: []const u8, min: f64, max: f64) !iterator.StringIterator {
+    var min_buf: [32]u8 = undefined;
+    var max_buf: [32]u8 = undefined;
+    return .init(try self.queryPooled("ZRANGEBYSCORE", &.{ key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max) }));
+}
+
+/// See `Connection.zrangebyscoreWithScores`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn zrangebyscoreWithScores(self: *Client, key: []const u8, min: f64, max: f64) !iterator.MemberScoreIterator {
+    var min_buf: [32]u8 = undefined;
+    var max_buf: [32]u8 = undefined;
+    return .init(try self.queryPooled("ZRANGEBYSCORE", &.{ key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max), "WITHSCORES" }));
+}
+
+/// See `Connection.zpopmin`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn zpopmin(self: *Client, key: []const u8, count: usize) !iterator.MemberScoreIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("ZPOPMIN", &.{ key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// See `Connection.zpopmax`. The iterator holds a pooled connection until
+/// `deinit`.
+pub fn zpopmax(self: *Client, key: []const u8, count: usize) !iterator.MemberScoreIterator {
+    var count_buf: [20]u8 = undefined;
+    return .init(try self.queryPooled("ZPOPMAX", &.{ key, protocol.formatInt(&count_buf, count) }));
 }
 
 // --- Server commands ---
