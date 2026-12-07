@@ -386,9 +386,11 @@ pipelines hold theirs until `deinit`.
   (10 s by default), and then returns `error.PoolTimeout`. Waiting commands
   get connections in the order they started waiting.
 - Up to `max_idle` connections are kept for reuse (all of them by default).
-  With `max_idle_time`, one idle for longer is closed instead of reused,
-  which avoids reusing connections that the server's `timeout` setting
-  closed.
+  With `max_idle_time`, one idle for longer is closed instead of reused.
+- Before an idle connection is reused, the client checks whether the server
+  closed it, such as after its `timeout` setting or a restart, and opens a
+  new one instead. It can check on Linux, macOS and the BSDs. Elsewhere, such
+  as on Windows, set `max_idle_time` below the server's `timeout`.
 - A task that holds a connection, such as with an open iterator, and runs
   another command needs a second one. With `max_size` in use, it waits for
   itself until `acquire_timeout`, or forever if that is null.
@@ -426,9 +428,7 @@ connect again.
 default), when:
 
 - connecting fails;
-- the connection breaks before the reply starts to arrive. If it was a
-  pooled connection that the server closed, the other idle ones are closed
-  too, so the retry opens a new one;
+- the connection breaks before the reply starts to arrive;
 - the reply is an error that says the server can't run commands for now:
   LOADING, READONLY after a failover, TRYAGAIN, MASTERDOWN, CLUSTERDOWN,
   NOREPLICAS, or too many clients.

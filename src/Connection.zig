@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const Pipeline = @import("Pipeline.zig");
@@ -379,6 +380,33 @@ fn ioTimeout(duration: ?std.Io.Duration) std.Io.Timeout {
     const d = duration orelse return .none;
     return .{ .duration = .{ .raw = d, .clock = .awake } };
 }
+
+/// Whether the server may have closed the connection, or sent something
+/// that wasn't asked for, while it was idle. It polls the socket, without
+/// waiting, reading or sending anything. Where that isn't supported, such as
+/// on Windows, it returns false.
+pub fn closedWhileIdle(self: *Connection) bool {
+    // TODO: Use `std.Io` instead of the raw syscall once it can poll a socket
+    // without waiting.
+    if (!can_poll) return false;
+    const posix = std.posix;
+    var fds = [1]posix.pollfd{.{ .fd = self.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+    while (true) {
+        const rc = posix.system.poll(&fds, fds.len, 0);
+        switch (posix.errno(rc)) {
+            // Readable means the end of the stream, or bytes nobody asked
+            // for. A reset reports an error or a hangup.
+            .SUCCESS => return rc != 0,
+            .INTR => continue,
+            else => return true,
+        }
+    }
+}
+
+const can_poll = switch (builtin.os.tag) {
+    .linux, .illumos => true,
+    else => builtin.os.tag.isBSD(),
+};
 
 pub fn close(self: *Connection) void {
     if (self.tls) |t| {

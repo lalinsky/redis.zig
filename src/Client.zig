@@ -87,8 +87,10 @@ pub const Options = struct {
     /// for a new connection, is limited by `connect_timeout` instead.
     acquire_timeout: ?std.Io.Duration = .fromSeconds(10),
     /// Idle connections older than this are closed instead of reused, or
-    /// null to keep them. Set it below the server's `timeout` setting, if it
-    /// has one, to avoid reusing connections the server closed.
+    /// null to keep them. A connection the server closed is found and
+    /// replaced before a command is sent on it, on Linux, macOS and the BSDs.
+    /// Elsewhere, such as on Windows, set this below the server's `timeout`
+    /// setting, if it has one.
     max_idle_time: ?std.Io.Duration = null,
     /// At least `Connection.min_read_buffer_size`, or `init` returns
     /// `error.ReadBufferTooSmall`.
@@ -121,9 +123,7 @@ pub const Options = struct {
     /// - The connection broke while the command was being written, or while
     ///   waiting for its reply. The server may have run the command before
     ///   the connection broke, so a retry can apply it twice, such as an
-    ///   INCR or an LPUSH. Set this to 0 if that is not acceptable. When a
-    ///   pooled connection turns out to be closed by the server, the other
-    ///   idle ones are closed too, so the retry opens a new one.
+    ///   INCR or an LPUSH. Set this to 0 if that is not acceptable.
     /// - The reply is an error that says the server can't run commands for
     ///   a while, such as LOADING, READONLY after a failover, or too many
     ///   clients.
@@ -279,7 +279,6 @@ fn run(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
     var attempts: usize = 0;
     while (true) {
         const conn = try self.acquire(&attempts);
-        const used = conn.used;
         var result = @call(.auto, func, .{conn} ++ args) catch |err| {
             if (!conn.broken) {
                 const error_reply = conn.error_reply;
@@ -291,10 +290,6 @@ fn run(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
             const blocking = conn.blocking;
             self.pool.discard(conn);
             if (!self.canResend(phase, blocking, err)) return err;
-            // A connection that was idle in the pool found closed. The
-            // server likely closed the other idle ones too, such as after a
-            // restart, so the retry opens a new one.
-            if (used and isClosed(err)) self.pool.closeIdle();
             if (try self.retry(&attempts, "command", err)) continue;
             return err;
         };
@@ -333,10 +328,20 @@ fn canResend(self: *const Client, phase: Connection.Phase, blocking: bool, err: 
 /// that fails.
 fn acquire(self: *Client, attempts: *usize) !*Connection {
     while (true) {
-        return self.pool.acquire() catch |err| {
+        const conn = self.pool.acquire() catch |err| {
             if (try self.retry(attempts, "connect", err)) continue;
             return err;
         };
+        // The server closes idle connections after its `timeout`, and all of
+        // them when it restarts. Nothing was sent on this one yet, so taking
+        // another doesn't count as a retry. A new connection isn't checked,
+        // so this ends once the idle ones run out.
+        if (conn.used and conn.closedWhileIdle()) {
+            log.debug("{f} idle connection was closed, taking another", .{self.address()});
+            self.pool.discard(conn);
+            continue;
+        }
+        return conn;
     }
 }
 
@@ -386,12 +391,6 @@ fn retryable(err: anyerror) bool {
         error.WrongArgumentCount => false,
         else => !isTlsError(err),
     };
-}
-
-/// Whether `err` says the server closed the connection, as it does with
-/// idle ones.
-fn isClosed(err: anyerror) bool {
-    return err == error.EndOfStream or err == error.ConnectionResetByPeer;
 }
 
 /// How long to wait before retry number `attempt`, counted from 1.
@@ -1135,7 +1134,8 @@ test "Client replaces a TLS connection the server closed while idle" {
     if (!tls.enabled) return error.SkipZigTest;
     const io = std.testing.io;
     var client = try Client.init(std.testing.allocator, io, "localhost:26381", .{
-        .retry_attempts = 1,
+        // Replaced before the command is sent, so without a retry.
+        .retry_attempts = 0,
         .tls = .{
             .ca = .{ .file = "testdata/tls/ca.pem" },
             .client_cert = .{ .cert_file = "testdata/tls/client.pem", .key_file = "testdata/tls/client-key.pem" },
@@ -1614,6 +1614,23 @@ test "temporary error replies are retried" {
     try std.testing.expectError(error.RedisError, client.ping());
 }
 
+test "a healthy idle connection is reused" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    // Both replies on one connection. A new one would get no reply and time
+    // out, which isn't retried.
+    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{ "+PONG\r\n", "+PONG\r\n" }, .hold });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{ .read_timeout = .fromSeconds(1) });
+    defer client.deinit();
+    try client.ping();
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try client.ping();
+}
+
 test "an idle connection the server closed is replaced" {
     const io = std.testing.io;
     var server: testing.FakeServer = try .init(io);
@@ -1628,7 +1645,8 @@ test "an idle connection the server closed is replaced" {
     defer serving.cancel(io) catch {};
 
     var buf: [32]u8 = undefined;
-    var client = try initFake(&server, &buf, .{ .retry_attempts = 1 });
+    // Replaced before the command is sent, so without a retry.
+    var client = try initFake(&server, &buf, .{ .retry_attempts = 0 });
     defer client.deinit();
     try client.ping();
     try io.sleep(.fromMilliseconds(50), .awake);
