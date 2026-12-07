@@ -71,26 +71,80 @@ pub const Options = struct {
     /// reply to it, such as a wrong password or a server without one, is
     /// `error.AuthenticationFailed`.
     password: ?[]const u8 = null,
-    /// Connect over TLS. Unless redis.zig is built with TLS (`-Dtls=native`
-    /// or `-Dtls=libssl`), connecting fails with `error.TlsNotEnabled`.
-    tls: ?TlsOptions = null,
+    /// Connect over TLS, with what the context loaded. It has to stay valid
+    /// until `connect` returns.
+    tls: ?*const TlsContext = null,
 };
 
-pub const TlsOptions = struct {
-    /// What the server's certificate must chain to. Required unless
-    /// `insecure_skip_verify` is set. It has to stay valid while
-    /// connections are made, such as until `Client.deinit`.
-    root_ca: ?*const ztls.TrustStore = null,
-    /// A client certificate, for a server that requires one, which Redis
-    /// does by default (`tls-auth-clients yes`). It has to stay valid like
-    /// `root_ca`.
-    auth: ?*const ztls.CertKeyPair = null,
-    /// The name sent as SNI and checked against the server's certificate.
-    /// Null is the host connected to. An IP address is checked against the
-    /// certificate's IP addresses.
-    server_name: ?[]const u8 = null,
-    /// Accept any certificate, checking nothing. For tests only.
-    insecure_skip_verify: bool = false,
+/// The certificates TLS connections use, loaded once and shared by any
+/// number of connections.
+pub const TlsContext = struct {
+    /// What the server's certificate must chain to. Null with
+    /// `insecure_skip_verify`.
+    trust: ?ztls.TrustStore,
+    cert: ?ztls.CertKeyPair,
+    server_name: ?[]const u8,
+    insecure_skip_verify: bool,
+
+    pub const Options = struct {
+        /// The certificate authorities the server's certificate must chain
+        /// to.
+        ca: Ca = .system,
+        /// A client certificate, for a server that requires one, which
+        /// Redis does by default (`tls-auth-clients yes`).
+        client_cert: ?ClientCert = null,
+        /// The name sent as SNI and checked against the server's
+        /// certificate. Null is the host connected to. An IP address is
+        /// checked against the certificate's IP addresses.
+        server_name: ?[]const u8 = null,
+        /// Accept any certificate, checking nothing. For tests only.
+        insecure_skip_verify: bool = false,
+    };
+
+    pub const Ca = union(enum) {
+        /// The system's certificate authorities.
+        system,
+        /// A PEM file with one or more certificates.
+        file: []const u8,
+    };
+
+    /// PEM files with the certificate chain, leaf first, and its private
+    /// key.
+    pub const ClientCert = struct {
+        cert_file: []const u8,
+        key_file: []const u8,
+    };
+
+    /// Load the certificates. Without TLS in the build, this fails with
+    /// `error.TlsNotEnabled`, unless there's nothing to load. The context
+    /// keeps a reference to `server_name`.
+    pub fn init(gpa: Allocator, io: std.Io, options: TlsContext.Options) !TlsContext {
+        var trust: ?ztls.TrustStore = null;
+        errdefer if (trust) |*t| t.deinit();
+        if (!options.insecure_skip_verify) {
+            trust = try ztls.TrustStore.init();
+            switch (options.ca) {
+                .system => try trust.?.addSystemBundle(gpa, io),
+                .file => |path| try trust.?.addPemFile(gpa, io, .cwd(), path),
+            }
+        }
+        const cert: ?ztls.CertKeyPair = if (options.client_cert) |c|
+            try ztls.CertKeyPair.fromFilePath(gpa, io, .cwd(), c.cert_file, c.key_file)
+        else
+            null;
+        return .{
+            .trust = trust,
+            .cert = cert,
+            .server_name = options.server_name,
+            .insecure_skip_verify = options.insecure_skip_verify,
+        };
+    }
+
+    pub fn deinit(self: *TlsContext, gpa: Allocator) void {
+        if (self.trust) |*t| t.deinit();
+        if (self.cert) |*c| c.deinit(gpa);
+        self.* = undefined;
+    }
 };
 
 /// A TLS connection's state, allocated in one block with the buffers of
@@ -176,14 +230,14 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
     };
 
     if (tls) |t| {
-        const tls_options = options.tls.?;
+        const ctx = options.tls.?;
         t.conn = ztls.client(&self.stream_reader.interface, &self.stream_writer.interface, .{
             .io = io,
             .gpa = gpa,
-            .host = tls_options.server_name orelse host,
-            .root_ca = tls_options.root_ca,
-            .auth = tls_options.auth,
-            .insecure_skip_verify = tls_options.insecure_skip_verify,
+            .host = ctx.server_name orelse host,
+            .root_ca = if (ctx.trust) |*trust| trust else null,
+            .auth = if (ctx.cert) |*cert| cert else null,
+            .insecure_skip_verify = ctx.insecure_skip_verify,
         }) catch |err| return switch (err) {
             // ztls only sees the socket fail; return the socket's error.
             error.ReadFailed => self.stream_reader.err orelse error.ReadFailed,
@@ -2338,17 +2392,15 @@ test "TLS" {
     if (!ztls.enabled) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+    const client_cert: TlsContext.ClientCert = .{ .cert_file = "testdata/tls/client.pem", .key_file = "testdata/tls/client-key.pem" };
 
-    var trust = try ztls.TrustStore.init();
-    defer trust.deinit();
-    try trust.addPemFile(gpa, io, .cwd(), "testdata/tls/ca.pem");
-    var cert = try ztls.CertKeyPair.fromFilePath(gpa, io, .cwd(), "testdata/tls/client.pem", "testdata/tls/client-key.pem");
-    defer cert.deinit(gpa);
+    var ctx: TlsContext = try .init(gpa, io, .{ .ca = .{ .file = "testdata/tls/ca.pem" }, .client_cert = client_cert });
+    defer ctx.deinit(gpa);
 
     // The certificate is for localhost, 127.0.0.1 and ::1.
     inline for (.{ "localhost", "127.0.0.1", "::1" }) |host| {
         var conn: Connection = undefined;
-        try conn.connect(gpa, io, host, testing.node_tls, .{ .tls = .{ .root_ca = &trust, .auth = &cert } });
+        try conn.connect(gpa, io, host, testing.node_tls, .{ .tls = &ctx });
         defer conn.close();
         try conn.ping();
         // More than a record's worth, both ways, through a small buffer.
@@ -2362,24 +2414,27 @@ test "TLS" {
 
     var conn: Connection = undefined;
 
-    // A certificate from a CA that isn't trusted.
-    var empty = try ztls.TrustStore.init();
-    defer empty.deinit();
-    try std.testing.expectError(error.CertificateIssuerNotFound, conn.connect(gpa, io, "localhost", testing.node_tls, .{
-        .tls = .{ .root_ca = &empty, .auth = &cert },
-    }));
+    // The test CA isn't one of the system's.
+    var system: TlsContext = try .init(gpa, io, .{ .client_cert = client_cert });
+    defer system.deinit(gpa);
+    try std.testing.expectError(error.CertificateIssuerNotFound, conn.connect(gpa, io, "localhost", testing.node_tls, .{ .tls = &system }));
 
     // A certificate for another name.
-    try std.testing.expectError(error.CertificateHostMismatch, conn.connect(gpa, io, "localhost", testing.node_tls, .{
-        .tls = .{ .root_ca = &trust, .auth = &cert, .server_name = "example.com" },
-    }));
+    var other_name: TlsContext = try .init(gpa, io, .{ .ca = .{ .file = "testdata/tls/ca.pem" }, .client_cert = client_cert, .server_name = "example.com" });
+    defer other_name.deinit(gpa);
+    try std.testing.expectError(error.CertificateHostMismatch, conn.connect(gpa, io, "localhost", testing.node_tls, .{ .tls = &other_name }));
 
     // The server requires a client certificate. TLS 1.3 finishes the
     // handshake first, so the first command fails.
-    if (conn.connect(gpa, io, "localhost", testing.node_tls, .{ .tls = .{ .root_ca = &trust } })) {
+    var no_cert: TlsContext = try .init(gpa, io, .{ .ca = .{ .file = "testdata/tls/ca.pem" } });
+    defer no_cert.deinit(gpa);
+    if (conn.connect(gpa, io, "localhost", testing.node_tls, .{ .tls = &no_cert })) {
         defer conn.close();
         try std.testing.expectError(error.TlsAlertCertificateRequired, conn.ping());
     } else |err| return err;
+
+    // A file that isn't there.
+    try std.testing.expectError(error.FileNotFound, TlsContext.init(gpa, io, .{ .ca = .{ .file = "testdata/tls/missing.pem" } }));
 
     // A plaintext connection to the TLS port.
     try conn.connect(gpa, io, "localhost", testing.node_tls, .{ .read_timeout = .fromSeconds(5) });
@@ -2389,8 +2444,12 @@ test "TLS" {
 
 test "TLS without -Dtls" {
     if (ztls.enabled) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expectError(error.TlsNotEnabled, TlsContext.init(gpa, io, .{}));
+
+    var ctx: TlsContext = try .init(gpa, io, .{ .insecure_skip_verify = true });
+    defer ctx.deinit(gpa);
     var conn: Connection = undefined;
-    try std.testing.expectError(error.TlsNotEnabled, conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node_tls, .{
-        .tls = .{ .insecure_skip_verify = true },
-    }));
+    try std.testing.expectError(error.TlsNotEnabled, conn.connect(gpa, io, "127.0.0.1", testing.node_tls, .{ .tls = &ctx }));
 }

@@ -95,36 +95,43 @@ const redis = b.dependency("redis", .{
 Then connect with the `tls` option:
 
 ```zig
-var trust = try redis.tls.TrustStore.init();
-defer trust.deinit();
-try trust.addSystemBundle(allocator, io); // or addPemFile(allocator, io, dir, path)
-
 var client = try redis.Client.init(allocator, io, "redis.example.com:6379", .{
-    .tls = .{ .root_ca = &trust },
+    .tls = .{},
 });
 defer client.deinit();
 ```
 
+The server's certificate is checked against the system's certificate
+authorities, and against the host, or `server_name` if set. For a server
+with a certificate from your own CA, give the CA's PEM file as
+`.ca = .{ .file = "ca.pem" }`.
+
 Redis itself requires a client certificate by default
-(`tls-auth-clients yes`), though managed services often don't. Pass one as
-`auth`:
+(`tls-auth-clients yes`), though managed services often don't:
 
 ```zig
-var cert = try redis.tls.CertKeyPair.fromFilePath(allocator, io, .cwd(), "client.pem", "client-key.pem");
-defer cert.deinit(allocator);
-
-var client = try redis.Client.init(allocator, io, "redis.example.com:6379", .{
-    .tls = .{ .root_ca = &trust, .auth = &cert },
-});
+.tls = .{
+    .ca = .{ .file = "ca.pem" },
+    .client_cert = .{ .cert_file = "client.pem", .key_file = "client-key.pem" },
+},
 ```
 
-The trust store and the certificate have to outlive the client. The
-server's certificate is checked against the host, or against
-`server_name` if set. `insecure_skip_verify` turns the check off, for
-tests only. `read_timeout`, not `connect_timeout`, limits the handshake.
+The client loads the certificates once, in `init`. A `Connection` takes a
+`redis.TlsContext` instead, which you load once and share:
 
-In a build without TLS, connecting with the `tls` option fails with
-`error.TlsNotEnabled`, and `redis.tls.enabled` is false.
+```zig
+var ctx = try redis.TlsContext.init(allocator, io, .{ .ca = .{ .file = "ca.pem" } });
+defer ctx.deinit(allocator);
+
+var conn: redis.Connection = undefined;
+try conn.connect(allocator, io, "redis.example.com", 6379, .{ .tls = &ctx });
+```
+
+`read_timeout`, not `connect_timeout`, limits the handshake.
+`insecure_skip_verify` turns the certificate check off, for tests only.
+
+In a build without TLS, the `tls` option fails with `error.TlsNotEnabled`,
+and `redis.tls.enabled` is false.
 
 TLS comes from [ztls](https://github.com/lalinsky/ztls), exported as
 `redis.tls`. Instead of `.native`, its own TLS implementation, you can

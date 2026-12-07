@@ -64,6 +64,8 @@ io: std.Io,
 host: []const u8,
 port: u16,
 pool: Pool,
+/// Loaded from `Options.tls`, and shared by the pool's connections.
+tls_context: ?*Connection.TlsContext,
 retry_attempts: usize,
 retry_interval: std.Io.Duration,
 
@@ -107,9 +109,9 @@ pub const Options = struct {
     /// sent with a password. The client keeps a reference to `username` and `password`,
     /// so they have to stay valid until `deinit`.
     password: ?[]const u8 = null,
-    /// Connect over TLS; see `Connection.TlsOptions`. What it points to has
-    /// to stay valid until `deinit`.
-    tls: ?Connection.TlsOptions = null,
+    /// Connect over TLS. `init` loads the certificates once, and all
+    /// connections share them; see `Connection.TlsContext.Options`.
+    tls: ?Connection.TlsContext.Options = null,
     /// How many times a command is sent again on a new connection after its
     /// connection broke (an error while reading or writing, other than a
     /// cancelation). The command may already have run when the error
@@ -140,6 +142,18 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
     if (options.read_buffer_size < Connection.min_read_buffer_size) return error.ReadBufferTooSmall;
     if (options.max_size == 0) return error.InvalidPoolSize;
 
+    // The connector points to it, so it can't move with the client.
+    const tls_context: ?*Connection.TlsContext = if (options.tls) |tls_options| blk: {
+        const ctx = try gpa.create(Connection.TlsContext);
+        errdefer gpa.destroy(ctx);
+        ctx.* = try .init(gpa, io, tls_options);
+        break :blk ctx;
+    } else null;
+    errdefer if (tls_context) |ctx| {
+        ctx.deinit(gpa);
+        gpa.destroy(ctx);
+    };
+
     const connector: Connector = .{
         .gpa = gpa,
         .io = io,
@@ -152,7 +166,7 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
             .write_timeout = options.write_timeout,
             .username = options.username,
             .password = options.password,
-            .tls = options.tls,
+            .tls = tls_context,
         },
     };
 
@@ -167,6 +181,7 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
             .acquire_timeout = options.acquire_timeout,
             .max_idle_time = options.max_idle_time,
         }),
+        .tls_context = tls_context,
         .retry_attempts = options.retry_attempts,
         .retry_interval = options.retry_interval,
     };
@@ -174,6 +189,10 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
 
 pub fn deinit(self: *Client) void {
     self.pool.deinit();
+    if (self.tls_context) |ctx| {
+        ctx.deinit(self.gpa);
+        self.gpa.destroy(ctx);
+    }
 }
 
 pub fn pipeline(self: *Client) !Pipeline {
@@ -1061,18 +1080,18 @@ test "Client connects to an IPv6 address" {
 const testing = @import("testing.zig");
 
 test "Client over TLS" {
-    const ztls = @import("ztls");
-    if (!ztls.enabled) return error.SkipZigTest;
+    if (!tls.enabled) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var trust = try ztls.TrustStore.init();
-    defer trust.deinit();
-    try trust.addPemFile(gpa, io, .cwd(), "testdata/tls/ca.pem");
-    var cert = try ztls.CertKeyPair.fromFilePath(gpa, io, .cwd(), "testdata/tls/client.pem", "testdata/tls/client-key.pem");
-    defer cert.deinit(gpa);
+    try std.testing.expectError(error.FileNotFound, Client.init(gpa, io, "localhost:26381", .{
+        .tls = .{ .ca = .{ .file = "testdata/tls/missing.pem" } },
+    }));
 
-    var client = try Client.init(gpa, io, "localhost:26381", .{ .tls = .{ .root_ca = &trust, .auth = &cert } });
+    var client = try Client.init(gpa, io, "localhost:26381", .{ .tls = .{
+        .ca = .{ .file = "testdata/tls/ca.pem" },
+        .client_cert = .{ .cert_file = "testdata/tls/client.pem", .key_file = "testdata/tls/client-key.pem" },
+    } });
     defer client.deinit();
 
     try client.set("client_tls_key", "value", .none);

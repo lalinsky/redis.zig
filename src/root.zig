@@ -6,8 +6,10 @@ pub const Connection = @import("Connection.zig");
 pub const Pipeline = @import("Pipeline.zig");
 pub const Reply = @import("Reply.zig");
 
-/// The TLS library, ztls, for `tls.TrustStore` and `tls.CertKeyPair`.
-/// `tls.enabled` tells whether redis.zig was built with TLS.
+pub const TlsContext = Connection.TlsContext;
+
+/// The TLS library, ztls. `tls.enabled` tells whether redis.zig was built
+/// with TLS.
 pub const tls = @import("ztls");
 
 // Re-export types
