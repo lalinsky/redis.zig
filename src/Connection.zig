@@ -128,12 +128,7 @@ const Tls = struct {
     }
 };
 
-/// What ztls's reader and writer fail with besides the socket's errors: an
-/// alert from the server, a bad record or a rejected certificate.
-pub const TlsReadError = @typeInfo(@FieldType(ztls.Connection.Reader, "err")).optional.child;
-pub const TlsWriteError = @typeInfo(@FieldType(ztls.Connection.Writer, "err")).optional.child;
-
-pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error || TlsWriteError || error{ConnectionBroken};
+pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error || ztls.Connection.Writer.Error || error{ConnectionBroken};
 
 /// Connect to a Redis server. `host` is an IP address, such as `127.0.0.1`,
 /// `::1` or `fe80::1%eth0` (IPv6 without brackets), or a host name to look up.
