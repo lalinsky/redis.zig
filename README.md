@@ -122,7 +122,8 @@ Borrowed values (`get`, `hget`, iterator `next()`, `Reply.readString`) are
 slices of the connection's read buffer, so they can be at most
 `read_buffer_size` bytes (4096 by default), including protocol overhead.
 Size it for the largest value you want to borrow, and use the `Alloc` or
-`Buf` variants for anything larger. Each connection has its own buffer.
+`Buf` variants for anything larger. Each connection has its own buffer,
+of at least 256 bytes, so that status and error lines fit.
 Pops, `getdel` and `setget` remove the value before it's read, so one that
 can't be read (too large, out of memory, a broken connection) is lost. Use
 `lpopAlloc`, `getdelAlloc` and the like if values can be larger than the

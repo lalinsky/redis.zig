@@ -24,6 +24,8 @@ retry_interval: std.Io.Duration,
 
 pub const Options = struct {
     max_idle: usize = 2,
+    /// At least `Connection.min_read_buffer_size`, or `init` returns
+    /// `error.ReadBufferTooSmall`.
     read_buffer_size: usize = 4096,
     write_buffer_size: usize = 4096,
     connect_timeout: std.Io.Timeout = .none,
@@ -61,6 +63,7 @@ pub const KeyType = Connection.KeyType;
 
 pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !Client {
     const host, const port = parseServer(server) orelse return error.InvalidServer;
+    if (options.read_buffer_size < Connection.min_read_buffer_size) return error.ReadBufferTooSmall;
 
     const pool_opts: Pool.Options = .{
         .max_idle = options.max_idle,
@@ -1131,7 +1134,7 @@ test "Client query returns the connection when the reply is closed early" {
 test "Client query keeps the connection after a value too large to borrow" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{
         .max_idle = 1,
-        .read_buffer_size = 64,
+        .read_buffer_size = Connection.min_read_buffer_size,
     });
     defer client.deinit();
 
