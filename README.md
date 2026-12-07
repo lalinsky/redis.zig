@@ -88,7 +88,7 @@ your `build.zig`:
 const redis = b.dependency("redis", .{
     .target = target,
     .optimize = optimize,
-    .tls = .native,
+    .tls = .native, // or .libssl, see below
 });
 ```
 
