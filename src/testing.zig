@@ -72,3 +72,63 @@ test "tests:beforeAll" {
 test "tests:afterAll" {
     try runDockerCompose(std.testing.allocator, std.testing.io, &.{"down"});
 }
+
+/// A local server that stands in for Redis in tests of what the client does
+/// when the server misbehaves.
+pub const FakeServer = struct {
+    server: std.Io.net.Server,
+
+    pub fn init(io: std.Io) !FakeServer {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        return .{ .server = try address.listen(io, .{}) };
+    }
+
+    pub fn deinit(self: *FakeServer, io: std.Io) void {
+        self.server.deinit(io);
+    }
+
+    pub fn port(self: *const FakeServer) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    pub const After = enum {
+        /// Keep the connection open, sending nothing, until the client
+        /// closes it.
+        hold,
+        /// Close the connection.
+        close,
+    };
+
+    /// Accept a connection and answer each command it sends with the next
+    /// of `replies`, as raw bytes, then do what `after` says. An empty reply
+    /// answers nothing.
+    pub fn serve(self: *FakeServer, io: std.Io, replies: []const []const u8, after: After) !void {
+        const stream = try self.server.accept(io);
+        defer stream.close(io);
+        var read_buffer: [4096]u8 = undefined;
+        var reader = stream.reader(io, &read_buffer);
+        var writer = stream.writer(io, &.{});
+        for (replies) |reply| {
+            try readCommand(&reader.interface);
+            try writer.interface.writeAll(reply);
+        }
+        switch (after) {
+            .hold => _ = reader.interface.discardRemaining() catch {},
+            .close => {},
+        }
+    }
+
+    /// Read one command, an array of bulk strings.
+    fn readCommand(reader: *std.Io.Reader) !void {
+        const count = try parseHeader(try reader.takeDelimiterInclusive('\n'), '*');
+        for (0..count) |_| {
+            const len = try parseHeader(try reader.takeDelimiterInclusive('\n'), '$');
+            try reader.discardAll(len + 2);
+        }
+    }
+
+    fn parseHeader(line: []const u8, prefix: u8) !usize {
+        if (line.len < 3 or line[0] != prefix) return error.ProtocolError;
+        return std.fmt.parseInt(usize, line[1 .. line.len - 2], 10);
+    }
+};

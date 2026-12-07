@@ -129,6 +129,17 @@ pub fn peekKind(self: *Reply) Error!Kind {
     };
 }
 
+/// The message of the next value if it's an error reply, such as
+/// `ERR unknown command 'X'`, or null if it isn't one. Nothing is consumed,
+/// so the value can still be read. The message is valid until the next call
+/// on the cursor.
+pub fn peekError(self: *Reply) Error!?[]const u8 {
+    if (try self.peekKind() != .err) return null;
+    const line = self.reader.peekDelimiterInclusive('\n') catch |err| return self.fail(err);
+    if (line.len < 3 or line[line.len - 2] != '\r') return self.fail(error.ProtocolError);
+    return line[1 .. line.len - 2];
+}
+
 /// Read the header of an array and return the number of items that
 /// follow, or null for a nil array. Read the items one by one after it.
 pub fn readArray(self: *Reply) Error!?usize {
@@ -751,4 +762,14 @@ test "a length that doesn't fit in usize is an error" {
     // On 64-bit targets the length fits, but the value can't be borrowed.
     const expected = if (@sizeOf(usize) >= 8) error.ValueTooLarge else error.Overflow;
     try std.testing.expectError(expected, reply.readString());
+}
+
+test "peekError" {
+    var reader: std.Io.Reader = .fixed("-LOADING Redis is loading\r\n:7\r\n");
+    var reply = Reply.init(&reader);
+    try std.testing.expectEqualStrings("LOADING Redis is loading", (try reply.peekError()).?);
+    try std.testing.expectError(error.RedisError, reply.readInteger());
+    reply = Reply.init(&reader);
+    try std.testing.expectEqual(null, try reply.peekError());
+    try std.testing.expectEqual(7, try reply.readInteger());
 }

@@ -57,9 +57,16 @@ pub fn deinit(self: *Pipeline) void {
     }
 }
 
-/// Write a command to the connection's buffer and record the type of its reply.
-/// The limit is checked first, so a rejected command never reaches the connection.
+/// Write a command given as a list of arguments to the connection's buffer
+/// and record the type of its reply.
 fn queue(self: *Pipeline, args: []const []const u8, resp_type: ResponseType) !void {
+    try self.queueWith(protocol.writeCommand, .{args}, resp_type);
+}
+
+/// Like `queue`, for a command written by `writeFn(writer, write_args...)`.
+/// The limit is checked first, so a rejected command never reaches the
+/// connection.
+fn queueWith(self: *Pipeline, comptime writeFn: anytype, write_args: anytype, resp_type: ResponseType) !void {
     if (self.conn.broken) {
         // A failed write cleared the connection's count.
         self.pending_len = 0;
@@ -68,7 +75,7 @@ fn queue(self: *Pipeline, args: []const []const u8, resp_type: ResponseType) !vo
     self.checkOwner();
     const count = self.pending_len;
     if (count >= max_commands) return error.TooManyCommands;
-    protocol.writeCommand(self.conn.writer(), args) catch |err| {
+    @call(.auto, writeFn, .{self.conn.writer()} ++ write_args) catch |err| {
         self.pending_len = 0;
         return self.conn.writeFailed(err);
     };
@@ -105,30 +112,22 @@ fn skipReplies(self: *Pipeline, count: usize) !void {
 // --- Command queueing ---
 
 pub fn set(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    try self.queue(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{}), .simple_string);
+    try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{} }, .simple_string);
 }
 
 /// The result is `.integer`, 1 if the value was set and 0 if not, like
 /// `hsetnx`.
 pub fn setnx(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    try self.queue(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"NX"}), .ok_or_nil);
+    try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{"NX"} }, .ok_or_nil);
 }
 
 /// The result is `.integer`, 1 if the value was set and 0 if not.
 pub fn setxx(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    try self.queue(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"XX"}), .ok_or_nil);
+    try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{"XX"} }, .ok_or_nil);
 }
 
 pub fn setget(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    try self.queue(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"}), .bulk_string);
+    try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{"GET"} }, .bulk_string);
 }
 
 pub fn get(self: *Pipeline, key: []const u8) !void {
@@ -136,13 +135,11 @@ pub fn get(self: *Pipeline, key: []const u8) !void {
 }
 
 pub fn mset(self: *Pipeline, pairs: []const Connection.KeyValue) !void {
-    var args_buf: [1 + 2 * Connection.max_keys][]const u8 = undefined;
-    try self.queue(try protocol.pairArgs(&args_buf, "MSET", pairs), .simple_string);
+    try self.queueWith(protocol.writePairs, .{ "MSET", pairs }, .simple_string);
 }
 
 pub fn msetnx(self: *Pipeline, pairs: []const Connection.KeyValue) !void {
-    var args_buf: [1 + 2 * Connection.max_keys][]const u8 = undefined;
-    try self.queue(try protocol.pairArgs(&args_buf, "MSETNX", pairs), .integer);
+    try self.queueWith(protocol.writePairs, .{ "MSETNX", pairs }, .integer);
 }
 
 pub fn append(self: *Pipeline, key: []const u8, value: []const u8) !void {
@@ -164,11 +161,7 @@ pub fn incrbyfloat(self: *Pipeline, key: []const u8, delta: f64) !void {
 }
 
 pub fn getex(self: *Pipeline, key: []const u8, expiry: Connection.Expiry) !void {
-    var args_buf: [4][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    args_buf[0] = "GETEX";
-    const args = protocol.getexArgs(args_buf[1..4], &num_buf, key, expiry);
-    try self.queue(args_buf[0 .. 1 + args.len], .bulk_string);
+    try self.queueWith(protocol.writeGetex, .{ key, expiry }, .bulk_string);
 }
 
 pub fn getrange(self: *Pipeline, key: []const u8, start: i64, end: i64) !void {
@@ -196,11 +189,7 @@ pub fn pexpiretime(self: *Pipeline, key: []const u8) !void {
 }
 
 pub fn del(self: *Pipeline, keys: []const []const u8) !void {
-    if (keys.len > Connection.max_keys) return error.TooManyKeys;
-    var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
-    args_buf[0] = "DEL";
-    @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    try self.queue(args_buf[0 .. 1 + keys.len], .integer);
+    try self.keysCommand("DEL", keys);
 }
 
 pub fn incr(self: *Pipeline, key: []const u8) !void {
@@ -242,11 +231,7 @@ pub fn unlink(self: *Pipeline, keys: []const []const u8) !void {
 }
 
 fn keysCommand(self: *Pipeline, name: []const u8, keys: []const []const u8) !void {
-    if (keys.len > Connection.max_keys) return error.TooManyKeys;
-    var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
-    args_buf[0] = name;
-    @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    try self.queue(args_buf[0 .. 1 + keys.len], .integer);
+    try self.queueWith(protocol.writeNamedCommand, .{ name, keys }, .integer);
 }
 
 pub fn pexpire(self: *Pipeline, key: []const u8, milliseconds: i64) !void {
@@ -286,24 +271,11 @@ pub fn hset(self: *Pipeline, key: []const u8, field: []const u8, value: []const 
 }
 
 pub fn hmset(self: *Pipeline, key: []const u8, fields: []const Connection.FieldValue) !void {
-    if (fields.len > Connection.max_keys) return error.TooManyKeys;
-    var args_buf: [2 + Connection.max_keys * 2][]const u8 = undefined;
-    args_buf[0] = "HSET";
-    args_buf[1] = key;
-    for (fields, 0..) |fv, i| {
-        args_buf[2 + i * 2] = fv.field;
-        args_buf[2 + i * 2 + 1] = fv.value;
-    }
-    try self.queue(args_buf[0 .. 2 + fields.len * 2], .integer);
+    try self.queueWith(protocol.writeHset, .{ key, fields }, .integer);
 }
 
 pub fn hdel(self: *Pipeline, key: []const u8, fields: []const []const u8) !void {
-    if (fields.len > Connection.max_keys) return error.TooManyKeys;
-    var args_buf: [Connection.max_keys + 2][]const u8 = undefined;
-    args_buf[0] = "HDEL";
-    args_buf[1] = key;
-    @memcpy(args_buf[2 .. 2 + fields.len], fields);
-    try self.queue(args_buf[0 .. 2 + fields.len], .integer);
+    try self.keyListCommand("HDEL", key, fields);
 }
 
 pub fn hexists(self: *Pipeline, key: []const u8, field: []const u8) !void {
@@ -341,12 +313,7 @@ pub fn rpush(self: *Pipeline, key: []const u8, elements: []const []const u8) !vo
 }
 
 fn keyListCommand(self: *Pipeline, name: []const u8, key: []const u8, items: []const []const u8) !void {
-    if (items.len > Connection.max_keys) return error.TooManyKeys;
-    var args_buf: [Connection.max_keys + 2][]const u8 = undefined;
-    args_buf[0] = name;
-    args_buf[1] = key;
-    @memcpy(args_buf[2 .. 2 + items.len], items);
-    try self.queue(args_buf[0 .. 2 + items.len], .integer);
+    try self.queueWith(protocol.writeKeyCommand, .{ name, key, items }, .integer);
 }
 
 pub fn lpop(self: *Pipeline, key: []const u8) !void {
@@ -423,9 +390,7 @@ pub fn spop(self: *Pipeline, key: []const u8) !void {
 // --- Sorted set commands ---
 
 pub fn zadd(self: *Pipeline, key: []const u8, members: []const Connection.MemberScore) !void {
-    var args_buf: [2 + 2 * Connection.max_keys][]const u8 = undefined;
-    var score_bufs: [Connection.max_keys][32]u8 = undefined;
-    try self.queue(try protocol.zaddArgs(&args_buf, &score_bufs, key, members), .integer);
+    try self.queueWith(protocol.writeZadd, .{ key, members }, .integer);
 }
 
 pub fn zrem(self: *Pipeline, key: []const u8, members: []const []const u8) !void {
@@ -511,6 +476,7 @@ pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
             return err;
         };
         done += 1;
+        self.conn.used = true;
     }
     return results;
 }
