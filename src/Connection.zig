@@ -44,6 +44,20 @@ pipelined: usize = 0,
 /// Set when an error left the connection out of step with the server, such
 /// as a failed read or write. Commands then return `error.ConnectionBroken`.
 broken: bool = false,
+/// How far the last command got. After an error that broke the connection,
+/// it tells whether the server may have run the command.
+phase: Phase = .writing,
+
+pub const Phase = enum {
+    /// The command is being written. The server hasn't received all of it,
+    /// so it didn't run it.
+    writing,
+    /// The command was sent, and its reply hasn't started to arrive. The
+    /// server may or may not have run it.
+    waiting,
+    /// The reply started to arrive, so the server ran the command.
+    reading,
+};
 
 pub const Options = struct {
     /// At least `min_read_buffer_size`, or `connect` returns
@@ -354,6 +368,7 @@ fn begin(self: *Connection) error{ConnectionBroken}!void {
     std.debug.assert(!self.reply_open); // the last Reply wasn't closed with deinit
     std.debug.assert(self.pipelined == 0); // a Pipeline has commands that weren't executed
     if (self.broken) return error.ConnectionBroken;
+    self.phase = .writing;
 }
 
 /// Send a command given as a list of arguments and return a cursor over its
@@ -363,13 +378,19 @@ fn send(self: *Connection, args: []const []const u8) Error!Reply {
 }
 
 /// Send a command written by `writeFn(writer, write_args...)`, such as
-/// `protocol.writeSet`, and return a cursor over its reply. Any error while
-/// writing breaks the connection, since part of the command may be sent.
+/// `protocol.writeSet`, wait for its reply to start, and return a cursor
+/// over it. Any error while writing breaks the connection, since part of the
+/// command may be sent.
 pub fn sendWith(self: *Connection, comptime writeFn: anytype, write_args: anytype) Error!Reply {
     try self.begin();
     @call(.auto, writeFn, .{self.writer()} ++ write_args) catch |err| return self.writeFailed(err);
     self.writer().flush() catch |err| return self.writeFailed(err);
-    return self.openReply();
+    self.phase = .waiting;
+    var reply = self.openReply();
+    errdefer reply.deinit();
+    _ = try reply.peekKind();
+    self.phase = .reading;
+    return reply;
 }
 
 /// A cursor over the next reply on the connection, for a command that was
@@ -1497,21 +1518,25 @@ test "query" {
 
 test "canceling while a reply is skipped re-arms the cancelation" {
     const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    // The reply starts, and the rest never arrives.
+    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{"*2\r\n$1\r\na\r\n"}, .hold });
+    defer serving.cancel(io) catch {};
+
     var conn: Connection = undefined;
-    try conn.connect(std.testing.allocator, io, "127.0.0.1", testing.node1, .{});
+    try conn.connect(std.testing.allocator, io, "127.0.0.1", server.port(), .{});
     defer conn.close();
-    _ = try conn.del(&.{"conn_cancel_list"});
 
     const S = struct {
         fn run(c: *Connection, _io: std.Io, in_deinit: *std.atomic.Value(bool)) !void {
-            // deinit blocks while it skips the reply, which takes up to 2
-            // seconds to arrive since the list is empty.
             // Signal even if query fails, so the test fails instead of waiting.
             var signaled = false;
             defer if (!signaled) in_deinit.store(true, .release);
-            var reply = try c.query("BLPOP", &.{ "conn_cancel_list", "2" });
+            var reply = try c.query("MGET", &.{ "a", "b" });
             signaled = true;
             in_deinit.store(true, .release);
+            // Blocks while it skips the rest of the reply.
             reply.deinit();
             // The cancelation that interrupted deinit has to reach this.
             try _io.sleep(.fromSeconds(10), .awake);

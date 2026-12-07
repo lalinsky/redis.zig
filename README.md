@@ -403,11 +403,12 @@ An error that leaves the connection in step with the server, such as a Redis
 error reply, running out of memory or a value of the wrong type, is returned
 and the connection stays usable. An error while reading or writing, after
 which the rest of a reply is unknown, breaks the connection. On `Client`, a
-broken connection is closed and the command is retried on a new one
-(`retry_attempts`, 2 by default), unless the task was canceled. Pipelines
-aren't retried. `query` and the commands that return borrowed values or
-iterators are retried only until their reply starts to arrive. The command may already have run, so a retry can apply it twice.
-Set `retry_attempts = 0` where that matters. On a dedicated `Connection`,
+broken connection is closed, and if the reply hadn't started to arrive, the
+command is retried on a new one (`retry_attempts`, 2 by default), unless the
+task was canceled. Once the reply starts, the command has run, so it isn't
+retried. Pipelines aren't retried. A connection can also break after the
+server ran the command but before the reply arrived, so a retry can apply
+it twice. Set `retry_attempts = 0` where that matters. On a dedicated `Connection`,
 commands then return `error.ConnectionBroken`; close it and connect again.
 
 ### Server Commands

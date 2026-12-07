@@ -5,7 +5,6 @@ const Pipeline = @import("Pipeline.zig");
 const resource_pool = @import("resource_pool.zig");
 const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
-const protocol = @import("protocol.zig");
 const borrowed = @import("borrowed.zig");
 const BorrowedString = borrowed.BorrowedString;
 const BorrowedKeyValue = borrowed.BorrowedKeyValue;
@@ -113,10 +112,11 @@ pub const Options = struct {
     /// connections share them; see `Connection.TlsContext.Options`.
     tls: ?Connection.TlsContext.Options = null,
     /// How many times a command is sent again on a new connection after its
-    /// connection broke (an error while reading or writing, other than a
-    /// cancelation). The command may already have run when the error
-    /// happens, so a retry can apply it twice, such as an INCR or an LPUSH.
-    /// Set it to 0 if that is not acceptable.
+    /// connection broke before the reply started to arrive (an error while
+    /// writing or reading, other than a cancelation). The server may have
+    /// run the command before the connection broke, so a retry can apply it
+    /// twice, such as an INCR or an LPUSH. Set it to 0 if that is not
+    /// acceptable.
     retry_attempts: usize = 2,
     retry_interval: std.Io.Duration = .{ .nanoseconds = 0 },
 };
@@ -196,8 +196,8 @@ pub fn deinit(self: *Client) void {
 }
 
 pub fn pipeline(self: *Client) !Pipeline {
-    const conn = try self.pool.acquire();
-    return Pipeline.init(conn, &self.pool);
+    var attempts: usize = 0;
+    return Pipeline.init(try self.acquire(&attempts), &self.pool);
 }
 
 /// Commands that change the state of the connection they run on. Pooled
@@ -240,70 +240,59 @@ pub fn query(self: *Client, comptime name: []const u8, args: []const []const u8)
     if (comptime std.ascii.eqlIgnoreCase(name, "SCRIPT")) {
         if (args.len > 0 and std.ascii.eqlIgnoreCase(args[0], "DEBUG")) return error.StatefulCommand;
     }
-    return self.queryPooled(name, args);
+    return self.run(Connection.query, .{ name, args });
 }
 
-fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply {
-    return self.startPooled(protocol.writeNamedCommand, .{ name, args });
-}
-
-/// Send a command written by `writeFn(writer, write_args...)` on a pooled
-/// connection and return a cursor over its reply, which holds the
-/// connection.
-fn startPooled(self: *Client, comptime writeFn: anytype, write_args: anytype) !Reply {
+/// Run `func(conn, args...)`, a `Connection` method, on a pooled
+/// connection, and retry it on a new one if the connection broke before the
+/// server could have run the command; see `Connection.phase`.
+///
+/// An error that leaves the connection in step with the server, such as a
+/// Redis error reply, is returned and the connection goes back to the pool.
+/// A result that holds the connection, such as an iterator, gives it back to
+/// the pool in its `deinit`.
+fn run(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
     var attempts: usize = 0;
     while (true) {
-        const conn = self.pool.acquire() catch |err| {
-            if (try self.retry(&attempts, "acquire", err)) continue;
-            return err;
-        };
-
-        if (startQuery(conn, writeFn, write_args)) |reply| {
-            var result = reply;
-            result.pool = &self.pool;
-            return result;
-        } else |err| {
+        const conn = try self.acquire(&attempts);
+        var result = @call(.auto, func, .{conn} ++ args) catch |err| {
+            if (!conn.broken) {
+                self.pool.release(conn);
+                return err;
+            }
+            const phase = conn.phase;
             self.pool.discard(conn);
-            if (try self.retry(&attempts, "query", err)) continue;
+            if (phase != .reading and try self.retry(&attempts, "command", err)) continue;
             return err;
+        };
+        if (heldReply(ReturnType(func), &result)) |reply| {
+            reply.pool = &self.pool;
+        } else {
+            self.pool.release(conn);
         }
-    }
-}
-
-/// Send the command and wait for its reply to start, so a stale connection
-/// is noticed while the command can still be retried.
-fn startQuery(conn: *Connection, comptime writeFn: anytype, write_args: anytype) !Reply {
-    var reply = try conn.sendWith(writeFn, write_args);
-    errdefer conn.reply_open = false;
-    _ = try reply.peekKind();
-    return reply;
-}
-
-fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
-    var attempts: usize = 0;
-    while (true) {
-        log.debug("{f} attempt {d}", .{ self.address(), attempts });
-        const conn = self.pool.acquire() catch |err| {
-            if (try self.retry(&attempts, "acquire", err)) continue;
-            return err;
-        };
-        var ok = false;
-        defer if (ok) self.pool.release(conn) else self.pool.discard(conn);
-
-        log.debug("{f} calling operation", .{self.address()});
-        const result = @call(.auto, func, .{conn} ++ args) catch |err| {
-            log.debug("{f} operation error: {}", .{ self.address(), err });
-            // An error that left the connection in step with the server
-            // (a Redis error, out of memory, a value of the wrong type) is
-            // the command's answer. Only a broken connection is retried.
-            ok = !conn.broken;
-            if (!ok and try self.retry(&attempts, "operation", err)) continue;
-            return err;
-        };
-        log.debug("{f} operation success", .{self.address()});
-        ok = true;
         return result;
     }
+}
+
+/// Take a connection from the pool, opening one if needed, and retry if
+/// that fails.
+fn acquire(self: *Client, attempts: *usize) !*Connection {
+    while (true) {
+        return self.pool.acquire() catch |err| {
+            if (try self.retry(attempts, "connect", err)) continue;
+            return err;
+        };
+    }
+}
+
+/// The reply in a result that holds its connection until `deinit`, such as
+/// a `Reply`, a borrowed value, an iterator or a scan page.
+fn heldReply(comptime T: type, result: *T) ?*Reply {
+    if (T == Reply) return result;
+    if (@typeInfo(T) != .@"struct") return null;
+    if (@hasField(T, "reply")) return &result.reply;
+    if (@hasField(T, "items")) return heldReply(@FieldType(T, "items"), &result.items);
+    return null;
 }
 
 fn address(self: *const Client) Server {
@@ -376,191 +365,189 @@ fn allDigits(s: []const u8) bool {
 /// See `Connection.get`. The result holds a pooled connection until
 /// `deinit`.
 pub fn get(self: *Client, key: []const u8) !BorrowedString {
-    return .init(try self.queryPooled("GET", &.{key}));
+    return self.run(Connection.get, .{key});
 }
 
 pub fn getAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.getAlloc, .{ allocator, key });
+    return self.run(Connection.getAlloc, .{ allocator, key });
 }
 
 pub fn getBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.getBuf, .{ buf, key });
+    return self.run(Connection.getBuf, .{ buf, key });
 }
 
 pub fn set(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !void {
-    return self.withConnection(Connection.set, .{ key, value, expiry });
+    return self.run(Connection.set, .{ key, value, expiry });
 }
 
 pub fn setnx(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !bool {
-    return self.withConnection(Connection.setnx, .{ key, value, expiry });
+    return self.run(Connection.setnx, .{ key, value, expiry });
 }
 
 pub fn setxx(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !bool {
-    return self.withConnection(Connection.setxx, .{ key, value, expiry });
+    return self.run(Connection.setxx, .{ key, value, expiry });
 }
 
 /// See `Connection.setget`. The result holds a pooled connection until
 /// `deinit`.
 pub fn setget(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !BorrowedString {
-    return .init(try self.startPooled(protocol.writeSet, .{ key, value, expiry, &.{"GET"} }));
+    return self.run(Connection.setget, .{ key, value, expiry });
 }
 
 pub fn setgetAlloc(self: *Client, allocator: Allocator, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
-    return self.withConnection(Connection.setgetAlloc, .{ allocator, key, value, expiry });
+    return self.run(Connection.setgetAlloc, .{ allocator, key, value, expiry });
 }
 
 pub fn setgetBuf(self: *Client, buf: []u8, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
-    return self.withConnection(Connection.setgetBuf, .{ buf, key, value, expiry });
+    return self.run(Connection.setgetBuf, .{ buf, key, value, expiry });
 }
 
 /// See `Connection.mget`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn mget(self: *Client, keys: []const []const u8) !iterator.NullableStringIterator {
-    return .init(try self.queryPooled("MGET", keys));
+    return self.run(Connection.mget, .{keys});
 }
 
 pub fn mset(self: *Client, pairs: []const KeyValue) !void {
-    return self.withConnection(Connection.mset, .{pairs});
+    return self.run(Connection.mset, .{pairs});
 }
 
 pub fn msetnx(self: *Client, pairs: []const KeyValue) !bool {
-    return self.withConnection(Connection.msetnx, .{pairs});
+    return self.run(Connection.msetnx, .{pairs});
 }
 
 pub fn append(self: *Client, key: []const u8, value: []const u8) !i64 {
-    return self.withConnection(Connection.append, .{ key, value });
+    return self.run(Connection.append, .{ key, value });
 }
 
 pub fn strlen(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.strlen, .{key});
+    return self.run(Connection.strlen, .{key});
 }
 
 /// See `Connection.getdel`. The result holds a pooled connection until
 /// `deinit`.
 pub fn getdel(self: *Client, key: []const u8) !BorrowedString {
-    return .init(try self.queryPooled("GETDEL", &.{key}));
+    return self.run(Connection.getdel, .{key});
 }
 
 pub fn getdelAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.getdelAlloc, .{ allocator, key });
+    return self.run(Connection.getdelAlloc, .{ allocator, key });
 }
 
 pub fn getdelBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.getdelBuf, .{ buf, key });
+    return self.run(Connection.getdelBuf, .{ buf, key });
 }
 
 pub fn incrbyfloat(self: *Client, key: []const u8, delta: f64) !f64 {
-    return self.withConnection(Connection.incrbyfloat, .{ key, delta });
+    return self.run(Connection.incrbyfloat, .{ key, delta });
 }
 
 /// See `Connection.getex`. The result holds a pooled connection until
 /// `deinit`.
 pub fn getex(self: *Client, key: []const u8, expiry: Expiry) !BorrowedString {
-    return .init(try self.startPooled(protocol.writeGetex, .{ key, expiry }));
+    return self.run(Connection.getex, .{ key, expiry });
 }
 
 pub fn getexAlloc(self: *Client, allocator: Allocator, key: []const u8, expiry: Expiry) !?[]u8 {
-    return self.withConnection(Connection.getexAlloc, .{ allocator, key, expiry });
+    return self.run(Connection.getexAlloc, .{ allocator, key, expiry });
 }
 
 pub fn getexBuf(self: *Client, buf: []u8, key: []const u8, expiry: Expiry) !?[]u8 {
-    return self.withConnection(Connection.getexBuf, .{ buf, key, expiry });
+    return self.run(Connection.getexBuf, .{ buf, key, expiry });
 }
 
 /// See `Connection.getrange`. The result holds a pooled connection until
 /// `deinit`.
 pub fn getrange(self: *Client, key: []const u8, start: i64, end: i64) !BorrowedString {
-    var start_buf: [20]u8 = undefined;
-    var end_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("GETRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }));
+    return self.run(Connection.getrange, .{ key, start, end });
 }
 
 pub fn getrangeAlloc(self: *Client, allocator: Allocator, key: []const u8, start: i64, end: i64) ![]u8 {
-    return self.withConnection(Connection.getrangeAlloc, .{ allocator, key, start, end });
+    return self.run(Connection.getrangeAlloc, .{ allocator, key, start, end });
 }
 
 pub fn getrangeBuf(self: *Client, buf: []u8, key: []const u8, start: i64, end: i64) ![]u8 {
-    return self.withConnection(Connection.getrangeBuf, .{ buf, key, start, end });
+    return self.run(Connection.getrangeBuf, .{ buf, key, start, end });
 }
 
 pub fn setrange(self: *Client, key: []const u8, offset: usize, value: []const u8) !i64 {
-    return self.withConnection(Connection.setrange, .{ key, offset, value });
+    return self.run(Connection.setrange, .{ key, offset, value });
 }
 
 pub fn del(self: *Client, keys: []const []const u8) !i64 {
-    return self.withConnection(Connection.del, .{keys});
+    return self.run(Connection.del, .{keys});
 }
 
 pub fn incr(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.incr, .{key});
+    return self.run(Connection.incr, .{key});
 }
 
 pub fn incrby(self: *Client, key: []const u8, delta: i64) !i64 {
-    return self.withConnection(Connection.incrby, .{ key, delta });
+    return self.run(Connection.incrby, .{ key, delta });
 }
 
 pub fn decr(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.decr, .{key});
+    return self.run(Connection.decr, .{key});
 }
 
 pub fn decrby(self: *Client, key: []const u8, delta: i64) !i64 {
-    return self.withConnection(Connection.decrby, .{ key, delta });
+    return self.run(Connection.decrby, .{ key, delta });
 }
 
 pub fn expire(self: *Client, key: []const u8, seconds: u32) !bool {
-    return self.withConnection(Connection.expire, .{ key, seconds });
+    return self.run(Connection.expire, .{ key, seconds });
 }
 
 pub fn ttl(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.ttl, .{key});
+    return self.run(Connection.ttl, .{key});
 }
 
 pub fn exists(self: *Client, keys: []const []const u8) !i64 {
-    return self.withConnection(Connection.exists, .{keys});
+    return self.run(Connection.exists, .{keys});
 }
 
 pub fn unlink(self: *Client, keys: []const []const u8) !i64 {
-    return self.withConnection(Connection.unlink, .{keys});
+    return self.run(Connection.unlink, .{keys});
 }
 
 pub fn pexpire(self: *Client, key: []const u8, milliseconds: i64) !bool {
-    return self.withConnection(Connection.pexpire, .{ key, milliseconds });
+    return self.run(Connection.pexpire, .{ key, milliseconds });
 }
 
 pub fn expireat(self: *Client, key: []const u8, unix_seconds: i64) !bool {
-    return self.withConnection(Connection.expireat, .{ key, unix_seconds });
+    return self.run(Connection.expireat, .{ key, unix_seconds });
 }
 
 pub fn persist(self: *Client, key: []const u8) !bool {
-    return self.withConnection(Connection.persist, .{key});
+    return self.run(Connection.persist, .{key});
 }
 
 pub fn pttl(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.pttl, .{key});
+    return self.run(Connection.pttl, .{key});
 }
 
 pub fn rename(self: *Client, key: []const u8, new_key: []const u8) !void {
-    return self.withConnection(Connection.rename, .{ key, new_key });
+    return self.run(Connection.rename, .{ key, new_key });
 }
 
 pub fn renamenx(self: *Client, key: []const u8, new_key: []const u8) !bool {
-    return self.withConnection(Connection.renamenx, .{ key, new_key });
+    return self.run(Connection.renamenx, .{ key, new_key });
 }
 
 pub fn copy(self: *Client, source: []const u8, destination: []const u8, opts: CopyOpts) !bool {
-    return self.withConnection(Connection.copy, .{ source, destination, opts });
+    return self.run(Connection.copy, .{ source, destination, opts });
 }
 
 pub fn expiretime(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.expiretime, .{key});
+    return self.run(Connection.expiretime, .{key});
 }
 
 pub fn pexpiretime(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.pexpiretime, .{key});
+    return self.run(Connection.pexpiretime, .{key});
 }
 
 pub fn keyType(self: *Client, key: []const u8) !KeyType {
-    return self.withConnection(Connection.keyType, .{key});
+    return self.run(Connection.keyType, .{key});
 }
 
 // --- Hash commands ---
@@ -568,398 +555,373 @@ pub fn keyType(self: *Client, key: []const u8) !KeyType {
 /// See `Connection.hget`. The result holds a pooled connection until
 /// `deinit`.
 pub fn hget(self: *Client, key: []const u8, field: []const u8) !BorrowedString {
-    return .init(try self.queryPooled("HGET", &.{ key, field }));
+    return self.run(Connection.hget, .{ key, field });
 }
 
 pub fn hgetAlloc(self: *Client, allocator: Allocator, key: []const u8, field: []const u8) !?[]u8 {
-    return self.withConnection(Connection.hgetAlloc, .{ allocator, key, field });
+    return self.run(Connection.hgetAlloc, .{ allocator, key, field });
 }
 
 pub fn hgetBuf(self: *Client, buf: []u8, key: []const u8, field: []const u8) !?[]u8 {
-    return self.withConnection(Connection.hgetBuf, .{ buf, key, field });
+    return self.run(Connection.hgetBuf, .{ buf, key, field });
 }
 
 pub fn hset(self: *Client, key: []const u8, field: []const u8, value: []const u8) !i64 {
-    return self.withConnection(Connection.hset, .{ key, field, value });
+    return self.run(Connection.hset, .{ key, field, value });
 }
 
 pub fn hmset(self: *Client, key: []const u8, fields: []const FieldValue) !i64 {
-    return self.withConnection(Connection.hmset, .{ key, fields });
+    return self.run(Connection.hmset, .{ key, fields });
 }
 
 pub fn hdel(self: *Client, key: []const u8, fields: []const []const u8) !i64 {
-    return self.withConnection(Connection.hdel, .{ key, fields });
+    return self.run(Connection.hdel, .{ key, fields });
 }
 
 pub fn hexists(self: *Client, key: []const u8, field: []const u8) !bool {
-    return self.withConnection(Connection.hexists, .{ key, field });
+    return self.run(Connection.hexists, .{ key, field });
 }
 
 pub fn hlen(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.hlen, .{key});
+    return self.run(Connection.hlen, .{key});
 }
 
 pub fn hincrby(self: *Client, key: []const u8, field: []const u8, delta: i64) !i64 {
-    return self.withConnection(Connection.hincrby, .{ key, field, delta });
+    return self.run(Connection.hincrby, .{ key, field, delta });
 }
 
 pub fn hincrbyfloat(self: *Client, key: []const u8, field: []const u8, delta: f64) !f64 {
-    return self.withConnection(Connection.hincrbyfloat, .{ key, field, delta });
+    return self.run(Connection.hincrbyfloat, .{ key, field, delta });
 }
 
 pub fn hsetnx(self: *Client, key: []const u8, field: []const u8, value: []const u8) !bool {
-    return self.withConnection(Connection.hsetnx, .{ key, field, value });
+    return self.run(Connection.hsetnx, .{ key, field, value });
 }
 
 /// See `Connection.hgetall`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn hgetall(self: *Client, key: []const u8) !iterator.FieldValueIterator {
-    return .init(try self.queryPooled("HGETALL", &.{key}));
+    return self.run(Connection.hgetall, .{key});
 }
 
 /// See `Connection.hkeys`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn hkeys(self: *Client, key: []const u8) !iterator.StringIterator {
-    return .init(try self.queryPooled("HKEYS", &.{key}));
+    return self.run(Connection.hkeys, .{key});
 }
 
 /// See `Connection.hvals`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn hvals(self: *Client, key: []const u8) !iterator.StringIterator {
-    return .init(try self.queryPooled("HVALS", &.{key}));
+    return self.run(Connection.hvals, .{key});
 }
 
 /// See `Connection.hmget`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn hmget(self: *Client, key: []const u8, fields: []const []const u8) !iterator.NullableStringIterator {
-    return .init(try self.startPooled(protocol.writeKeyCommand, .{ "HMGET", key, fields }));
+    return self.run(Connection.hmget, .{ key, fields });
 }
 
 // --- List commands ---
 
 pub fn lpush(self: *Client, key: []const u8, elements: []const []const u8) !i64 {
-    return self.withConnection(Connection.lpush, .{ key, elements });
+    return self.run(Connection.lpush, .{ key, elements });
 }
 
 pub fn rpush(self: *Client, key: []const u8, elements: []const []const u8) !i64 {
-    return self.withConnection(Connection.rpush, .{ key, elements });
+    return self.run(Connection.rpush, .{ key, elements });
 }
 
 /// See `Connection.lpop`. The result holds a pooled connection until
 /// `deinit`.
 pub fn lpop(self: *Client, key: []const u8) !BorrowedString {
-    return .init(try self.queryPooled("LPOP", &.{key}));
+    return self.run(Connection.lpop, .{key});
 }
 
 pub fn lpopAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.lpopAlloc, .{ allocator, key });
+    return self.run(Connection.lpopAlloc, .{ allocator, key });
 }
 
 pub fn lpopBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.lpopBuf, .{ buf, key });
+    return self.run(Connection.lpopBuf, .{ buf, key });
 }
 
 /// See `Connection.rpop`. The result holds a pooled connection until
 /// `deinit`.
 pub fn rpop(self: *Client, key: []const u8) !BorrowedString {
-    return .init(try self.queryPooled("RPOP", &.{key}));
+    return self.run(Connection.rpop, .{key});
 }
 
 pub fn rpopAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.rpopAlloc, .{ allocator, key });
+    return self.run(Connection.rpopAlloc, .{ allocator, key });
 }
 
 pub fn rpopBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.rpopBuf, .{ buf, key });
+    return self.run(Connection.rpopBuf, .{ buf, key });
 }
 
 /// See `Connection.lpopCount`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn lpopCount(self: *Client, key: []const u8, count: usize) !iterator.StringIterator {
-    var count_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("LPOP", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return self.run(Connection.lpopCount, .{ key, count });
 }
 
 /// See `Connection.rpopCount`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn rpopCount(self: *Client, key: []const u8, count: usize) !iterator.StringIterator {
-    var count_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("RPOP", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return self.run(Connection.rpopCount, .{ key, count });
 }
 
 /// See `Connection.blpop`. The result holds a pooled connection until
 /// `deinit`, and so does the wait. If the connection breaks while waiting,
 /// the command is retried and its timeout starts again.
 pub fn blpop(self: *Client, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
-    return self.blockingPop("BLPOP", keys, timeout);
+    return self.run(Connection.blpop, .{ keys, timeout });
 }
 
 /// See `Connection.brpop`. The result holds a pooled connection until
 /// `deinit`.
 pub fn brpop(self: *Client, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
-    return self.blockingPop("BRPOP", keys, timeout);
-}
-
-fn blockingPop(self: *Client, name: []const u8, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
-    return .init(try self.startPooled(protocol.writeBlockingPop, .{ name, keys, timeout }));
+    return self.run(Connection.brpop, .{ keys, timeout });
 }
 
 pub fn blpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
-    return self.withConnection(Connection.blpopAlloc, .{ allocator, keys, timeout });
+    return self.run(Connection.blpopAlloc, .{ allocator, keys, timeout });
 }
 
 pub fn brpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
-    return self.withConnection(Connection.brpopAlloc, .{ allocator, keys, timeout });
+    return self.run(Connection.brpopAlloc, .{ allocator, keys, timeout });
 }
 
 /// See `Connection.lmove`. The result holds a pooled connection until
 /// `deinit`.
 pub fn lmove(self: *Client, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd) !BorrowedString {
-    return .init(try self.queryPooled("LMOVE", &.{ source, destination, from.arg(), to.arg() }));
+    return self.run(Connection.lmove, .{ source, destination, from, to });
 }
 
 pub fn lmoveAlloc(self: *Client, allocator: Allocator, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd) !?[]u8 {
-    return self.withConnection(Connection.lmoveAlloc, .{ allocator, source, destination, from, to });
+    return self.run(Connection.lmoveAlloc, .{ allocator, source, destination, from, to });
 }
 
 pub fn lmoveBuf(self: *Client, buf: []u8, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd) !?[]u8 {
-    return self.withConnection(Connection.lmoveBuf, .{ buf, source, destination, from, to });
+    return self.run(Connection.lmoveBuf, .{ buf, source, destination, from, to });
 }
 
 /// See `Connection.blmove`. The result holds a pooled connection until
 /// `deinit`, and so does the wait. If the connection breaks while waiting,
 /// the command is retried and its timeout starts again.
 pub fn blmove(self: *Client, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !BorrowedString {
-    var timeout_buf: [32]u8 = undefined;
-    return .init(try self.queryPooled("BLMOVE", &.{ source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) }));
+    return self.run(Connection.blmove, .{ source, destination, from, to, timeout });
 }
 
 pub fn blmoveAlloc(self: *Client, allocator: Allocator, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !?[]u8 {
-    return self.withConnection(Connection.blmoveAlloc, .{ allocator, source, destination, from, to, timeout });
+    return self.run(Connection.blmoveAlloc, .{ allocator, source, destination, from, to, timeout });
 }
 
 pub fn linsert(self: *Client, key: []const u8, position: InsertPosition, pivot: []const u8, element: []const u8) !i64 {
-    return self.withConnection(Connection.linsert, .{ key, position, pivot, element });
+    return self.run(Connection.linsert, .{ key, position, pivot, element });
 }
 
 pub fn lpos(self: *Client, key: []const u8, element: []const u8) !?i64 {
-    return self.withConnection(Connection.lpos, .{ key, element });
+    return self.run(Connection.lpos, .{ key, element });
 }
 
 pub fn llen(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.llen, .{key});
+    return self.run(Connection.llen, .{key});
 }
 
 /// See `Connection.lrange`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn lrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
-    var start_buf: [20]u8 = undefined;
-    var stop_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("LRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+    return self.run(Connection.lrange, .{ key, start, stop });
 }
 
 /// See `Connection.lindex`. The result holds a pooled connection until
 /// `deinit`.
 pub fn lindex(self: *Client, key: []const u8, index: i64) !BorrowedString {
-    var index_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("LINDEX", &.{ key, protocol.formatInt(&index_buf, index) }));
+    return self.run(Connection.lindex, .{ key, index });
 }
 
 pub fn lindexAlloc(self: *Client, allocator: Allocator, key: []const u8, index: i64) !?[]u8 {
-    return self.withConnection(Connection.lindexAlloc, .{ allocator, key, index });
+    return self.run(Connection.lindexAlloc, .{ allocator, key, index });
 }
 
 pub fn lindexBuf(self: *Client, buf: []u8, key: []const u8, index: i64) !?[]u8 {
-    return self.withConnection(Connection.lindexBuf, .{ buf, key, index });
+    return self.run(Connection.lindexBuf, .{ buf, key, index });
 }
 
 pub fn lset(self: *Client, key: []const u8, index: i64, element: []const u8) !void {
-    return self.withConnection(Connection.lset, .{ key, index, element });
+    return self.run(Connection.lset, .{ key, index, element });
 }
 
 pub fn lrem(self: *Client, key: []const u8, count: i64, element: []const u8) !i64 {
-    return self.withConnection(Connection.lrem, .{ key, count, element });
+    return self.run(Connection.lrem, .{ key, count, element });
 }
 
 pub fn ltrim(self: *Client, key: []const u8, start: i64, stop: i64) !void {
-    return self.withConnection(Connection.ltrim, .{ key, start, stop });
+    return self.run(Connection.ltrim, .{ key, start, stop });
 }
 
 // --- Set commands ---
 
 pub fn sadd(self: *Client, key: []const u8, members: []const []const u8) !i64 {
-    return self.withConnection(Connection.sadd, .{ key, members });
+    return self.run(Connection.sadd, .{ key, members });
 }
 
 pub fn srem(self: *Client, key: []const u8, members: []const []const u8) !i64 {
-    return self.withConnection(Connection.srem, .{ key, members });
+    return self.run(Connection.srem, .{ key, members });
 }
 
 pub fn scard(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.scard, .{key});
+    return self.run(Connection.scard, .{key});
 }
 
 pub fn sismember(self: *Client, key: []const u8, member: []const u8) !bool {
-    return self.withConnection(Connection.sismember, .{ key, member });
+    return self.run(Connection.sismember, .{ key, member });
 }
 
 /// See `Connection.smembers`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn smembers(self: *Client, key: []const u8) !iterator.StringIterator {
-    return .init(try self.queryPooled("SMEMBERS", &.{key}));
+    return self.run(Connection.smembers, .{key});
 }
 
 /// See `Connection.sinter`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn sinter(self: *Client, keys: []const []const u8) !iterator.StringIterator {
-    return .init(try self.queryPooled("SINTER", keys));
+    return self.run(Connection.sinter, .{keys});
 }
 
 /// See `Connection.sunion`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn sunion(self: *Client, keys: []const []const u8) !iterator.StringIterator {
-    return .init(try self.queryPooled("SUNION", keys));
+    return self.run(Connection.sunion, .{keys});
 }
 
 /// See `Connection.sdiff`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn sdiff(self: *Client, keys: []const []const u8) !iterator.StringIterator {
-    return .init(try self.queryPooled("SDIFF", keys));
+    return self.run(Connection.sdiff, .{keys});
 }
 
 pub fn smove(self: *Client, source: []const u8, destination: []const u8, member: []const u8) !bool {
-    return self.withConnection(Connection.smove, .{ source, destination, member });
+    return self.run(Connection.smove, .{ source, destination, member });
 }
 
 /// See `Connection.srandmember`. The result holds a pooled connection until
 /// `deinit`.
 pub fn srandmember(self: *Client, key: []const u8) !BorrowedString {
-    return .init(try self.queryPooled("SRANDMEMBER", &.{key}));
+    return self.run(Connection.srandmember, .{key});
 }
 
 pub fn srandmemberAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.srandmemberAlloc, .{ allocator, key });
+    return self.run(Connection.srandmemberAlloc, .{ allocator, key });
 }
 
 pub fn srandmemberBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.srandmemberBuf, .{ buf, key });
+    return self.run(Connection.srandmemberBuf, .{ buf, key });
 }
 
 /// See `Connection.srandmemberCount`. The iterator holds a pooled
 /// connection until `deinit`.
 pub fn srandmemberCount(self: *Client, key: []const u8, count: i64) !iterator.StringIterator {
-    var count_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("SRANDMEMBER", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return self.run(Connection.srandmemberCount, .{ key, count });
 }
 
 /// See `Connection.spop`. The result holds a pooled connection until
 /// `deinit`.
 pub fn spop(self: *Client, key: []const u8) !BorrowedString {
-    return .init(try self.queryPooled("SPOP", &.{key}));
+    return self.run(Connection.spop, .{key});
 }
 
 pub fn spopAlloc(self: *Client, allocator: Allocator, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.spopAlloc, .{ allocator, key });
+    return self.run(Connection.spopAlloc, .{ allocator, key });
 }
 
 pub fn spopBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
-    return self.withConnection(Connection.spopBuf, .{ buf, key });
+    return self.run(Connection.spopBuf, .{ buf, key });
 }
 
 // --- Sorted set commands ---
 
 pub fn zadd(self: *Client, key: []const u8, members: []const MemberScore) !i64 {
-    return self.withConnection(Connection.zadd, .{ key, members });
+    return self.run(Connection.zadd, .{ key, members });
 }
 
 pub fn zrem(self: *Client, key: []const u8, members: []const []const u8) !i64 {
-    return self.withConnection(Connection.zrem, .{ key, members });
+    return self.run(Connection.zrem, .{ key, members });
 }
 
 pub fn zscore(self: *Client, key: []const u8, member: []const u8) !?f64 {
-    return self.withConnection(Connection.zscore, .{ key, member });
+    return self.run(Connection.zscore, .{ key, member });
 }
 
 pub fn zincrby(self: *Client, key: []const u8, member: []const u8, delta: f64) !f64 {
-    return self.withConnection(Connection.zincrby, .{ key, member, delta });
+    return self.run(Connection.zincrby, .{ key, member, delta });
 }
 
 pub fn zcard(self: *Client, key: []const u8) !i64 {
-    return self.withConnection(Connection.zcard, .{key});
+    return self.run(Connection.zcard, .{key});
 }
 
 pub fn zcount(self: *Client, key: []const u8, min: f64, max: f64) !i64 {
-    return self.withConnection(Connection.zcount, .{ key, min, max });
+    return self.run(Connection.zcount, .{ key, min, max });
 }
 
 pub fn zrank(self: *Client, key: []const u8, member: []const u8) !?i64 {
-    return self.withConnection(Connection.zrank, .{ key, member });
+    return self.run(Connection.zrank, .{ key, member });
 }
 
 pub fn zrevrank(self: *Client, key: []const u8, member: []const u8) !?i64 {
-    return self.withConnection(Connection.zrevrank, .{ key, member });
+    return self.run(Connection.zrevrank, .{ key, member });
 }
 
 /// See `Connection.zrange`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
-    var start_buf: [20]u8 = undefined;
-    var stop_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("ZRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+    return self.run(Connection.zrange, .{ key, start, stop });
 }
 
 /// See `Connection.zrangeWithScores`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrangeWithScores(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
-    var start_buf: [20]u8 = undefined;
-    var stop_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("ZRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+    return self.run(Connection.zrangeWithScores, .{ key, start, stop });
 }
 
 /// See `Connection.zrevrange`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrevrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
-    var start_buf: [20]u8 = undefined;
-    var stop_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("ZREVRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+    return self.run(Connection.zrevrange, .{ key, start, stop });
 }
 
 /// See `Connection.zrevrangeWithScores`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrevrangeWithScores(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
-    var start_buf: [20]u8 = undefined;
-    var stop_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("ZREVRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+    return self.run(Connection.zrevrangeWithScores, .{ key, start, stop });
 }
 
 /// See `Connection.zrangebyscore`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrangebyscore(self: *Client, key: []const u8, min: f64, max: f64) !iterator.StringIterator {
-    var min_buf: [32]u8 = undefined;
-    var max_buf: [32]u8 = undefined;
-    return .init(try self.queryPooled("ZRANGEBYSCORE", &.{ key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max) }));
+    return self.run(Connection.zrangebyscore, .{ key, min, max });
 }
 
 /// See `Connection.zrangebyscoreWithScores`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrangebyscoreWithScores(self: *Client, key: []const u8, min: f64, max: f64) !iterator.MemberScoreIterator {
-    var min_buf: [32]u8 = undefined;
-    var max_buf: [32]u8 = undefined;
-    return .init(try self.queryPooled("ZRANGEBYSCORE", &.{ key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max), "WITHSCORES" }));
+    return self.run(Connection.zrangebyscoreWithScores, .{ key, min, max });
 }
 
 /// See `Connection.zpopmin`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zpopmin(self: *Client, key: []const u8, count: usize) !iterator.MemberScoreIterator {
-    var count_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("ZPOPMIN", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return self.run(Connection.zpopmin, .{ key, count });
 }
 
 /// See `Connection.zpopmax`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zpopmax(self: *Client, key: []const u8, count: usize) !iterator.MemberScoreIterator {
-    var count_buf: [20]u8 = undefined;
-    return .init(try self.queryPooled("ZPOPMAX", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return self.run(Connection.zpopmax, .{ key, count });
 }
 
 // --- Scan commands ---
@@ -967,39 +929,39 @@ pub fn zpopmax(self: *Client, key: []const u8, count: usize) !iterator.MemberSco
 /// See `Connection.scan`. Each page holds a pooled connection until
 /// `deinit`, and the next page may use another one.
 pub fn scan(self: *Client, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
-    return .init(try self.startPooled(protocol.writeScan, .{ "SCAN", null, cursor, opts }));
+    return self.run(Connection.scan, .{ cursor, opts });
 }
 
 /// See `Connection.hscan`. Each page holds a pooled connection until
 /// `deinit`.
 pub fn hscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.FieldValueScanPage {
-    return .init(try self.startPooled(protocol.writeScan, .{ "HSCAN", key, cursor, opts }));
+    return self.run(Connection.hscan, .{ key, cursor, opts });
 }
 
 /// See `Connection.sscan`. Each page holds a pooled connection until
 /// `deinit`.
 pub fn sscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
-    return .init(try self.startPooled(protocol.writeScan, .{ "SSCAN", key, cursor, opts }));
+    return self.run(Connection.sscan, .{ key, cursor, opts });
 }
 
 /// See `Connection.zscan`. Each page holds a pooled connection until
 /// `deinit`.
 pub fn zscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.MemberScoreScanPage {
-    return .init(try self.startPooled(protocol.writeScan, .{ "ZSCAN", key, cursor, opts }));
+    return self.run(Connection.zscan, .{ key, cursor, opts });
 }
 
 // --- Server commands ---
 
 pub fn ping(self: *Client) !void {
-    return self.withConnection(Connection.ping, .{});
+    return self.run(Connection.ping, .{});
 }
 
 pub fn flushdb(self: *Client) !void {
-    return self.withConnection(Connection.flushdb, .{});
+    return self.run(Connection.flushdb, .{});
 }
 
 pub fn dbsize(self: *Client) !i64 {
-    return self.withConnection(Connection.dbsize, .{});
+    return self.run(Connection.dbsize, .{});
 }
 
 /// Whether `err` is one of ztls's own errors, rather than the socket's, which
@@ -1457,6 +1419,33 @@ test "a canceled operation, a rejected password or a pool timeout isn't retried"
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(try client.retry(&attempts, "operation", error.ConnectionResetByPeer));
     try std.testing.expectEqual(1, attempts);
+}
+
+test "a command is retried until its reply starts" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    const S = struct {
+        fn serve(srv: *testing.FakeServer, _io: std.Io) !void {
+            // The first connection closes without answering PING. The
+            // second answers it, and closes in the middle of the reply to
+            // GET.
+            try srv.serve(_io, &.{""}, .close);
+            try srv.serve(_io, &.{ "+PONG\r\n", "$5\r\nab" }, .close);
+        }
+    };
+    var serving = try io.concurrent(S.serve, .{ &server, io });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    const server_name = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{server.port()});
+    // A retry of GET would wait for a reply that never comes.
+    var client = try Client.init(std.testing.allocator, io, server_name, .{ .read_timeout = .fromSeconds(2) });
+    defer client.deinit();
+
+    try client.ping();
+    var value_buf: [8]u8 = undefined;
+    try std.testing.expectError(error.EndOfStream, client.getBuf(&value_buf, "k"));
 }
 
 test "retry after server restart" {
