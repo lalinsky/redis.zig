@@ -36,7 +36,7 @@ stream: std.Io.net.Stream,
 stream_reader: stream_io.Reader,
 stream_writer: stream_io.Writer,
 /// Set on a TLS connection.
-tls: ?Tls = null,
+tls: ?*Tls = null,
 read_buffer: []u8,
 write_buffer: []u8,
 /// Set while a `Reply` is reading from the connection.
@@ -93,15 +93,39 @@ pub const TlsOptions = struct {
     insecure_skip_verify: bool = false,
 };
 
+/// A TLS connection's state, allocated in one block with the buffers of
+/// `stream_reader` and `stream_writer` after it, which have to fit a whole
+/// record.
 const Tls = struct {
     conn: ztls.Connection,
     /// Where commands are written to and replies read from, with
     /// `read_buffer` and `write_buffer`.
     reader: ztls.Connection.Reader,
     writer: ztls.Connection.Writer,
-    /// The buffers of `stream_reader` and `stream_writer`, which have to fit
-    /// a whole record.
-    buffer: []u8,
+
+    const block_len = @sizeOf(Tls) + ztls.input_buffer_len + ztls.output_buffer_len;
+
+    fn create(gpa: Allocator) Allocator.Error!*Tls {
+        const bytes = try gpa.alignedAlloc(u8, .of(Tls), block_len);
+        return @ptrCast(bytes.ptr);
+    }
+
+    fn destroy(self: *Tls, gpa: Allocator) void {
+        gpa.free(self.block());
+    }
+
+    fn block(self: *Tls) []align(@alignOf(Tls)) u8 {
+        const ptr: [*]align(@alignOf(Tls)) u8 = @ptrCast(self);
+        return ptr[0..block_len];
+    }
+
+    fn inputBuffer(self: *Tls) []u8 {
+        return self.block()[@sizeOf(Tls)..][0..ztls.input_buffer_len];
+    }
+
+    fn outputBuffer(self: *Tls) []u8 {
+        return self.block()[@sizeOf(Tls) + ztls.input_buffer_len ..];
+    }
 };
 
 /// What ztls's reader and writer fail with besides the socket's errors: an
@@ -141,10 +165,10 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
 
     // With TLS, the socket's reader and writer get buffers that fit a whole
     // record, and the read and write buffers go to ztls's reader and writer.
-    const tls_buffer: []u8 = if (options.tls != null) try gpa.alloc(u8, ztls.input_buffer_len + ztls.output_buffer_len) else &.{};
-    errdefer gpa.free(tls_buffer);
-    const stream_read_buffer = if (options.tls != null) tls_buffer[0..ztls.input_buffer_len] else read_buffer;
-    const stream_write_buffer = if (options.tls != null) tls_buffer[ztls.input_buffer_len..] else write_buffer;
+    const tls: ?*Tls = if (options.tls != null) try Tls.create(gpa) else null;
+    errdefer if (tls) |t| t.destroy(gpa);
+    const stream_read_buffer = if (tls) |t| t.inputBuffer() else read_buffer;
+    const stream_write_buffer = if (tls) |t| t.outputBuffer() else write_buffer;
 
     self.* = .{
         .gpa = gpa,
@@ -156,26 +180,26 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
         .write_buffer = write_buffer,
     };
 
-    if (options.tls) |tls| {
-        const conn = ztls.client(&self.stream_reader.interface, &self.stream_writer.interface, .{
+    if (tls) |t| {
+        const tls_options = options.tls.?;
+        t.conn = ztls.client(&self.stream_reader.interface, &self.stream_writer.interface, .{
             .io = io,
             .gpa = gpa,
-            .host = tls.server_name orelse host,
-            .root_ca = tls.root_ca,
-            .auth = tls.auth,
-            .insecure_skip_verify = tls.insecure_skip_verify,
+            .host = tls_options.server_name orelse host,
+            .root_ca = tls_options.root_ca,
+            .auth = tls_options.auth,
+            .insecure_skip_verify = tls_options.insecure_skip_verify,
         }) catch |err| return switch (err) {
             // ztls only sees the socket fail; return the socket's error.
             error.ReadFailed => self.stream_reader.err orelse error.ReadFailed,
             error.WriteFailed => self.stream_writer.err orelse error.WriteFailed,
             else => |e| e,
         };
-        self.tls = .{ .conn = conn, .reader = undefined, .writer = undefined, .buffer = tls_buffer };
-        const t = &self.tls.?;
         t.reader = t.conn.reader(read_buffer);
         t.writer = t.conn.writer(write_buffer);
+        self.tls = t;
     }
-    errdefer if (self.tls) |*t| t.conn.deinit();
+    errdefer if (self.tls) |t| t.conn.deinit();
 
     if (options.password) |password| try self.auth(options.username, password);
 }
@@ -183,21 +207,21 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
 /// What replies are read from: ztls's reader on a TLS connection, or the
 /// socket's.
 pub fn reader(self: *Connection) *std.Io.Reader {
-    if (self.tls) |*t| return &t.reader.interface;
+    if (self.tls) |t| return &t.reader.interface;
     return &self.stream_reader.interface;
 }
 
 /// What commands are written to: ztls's writer on a TLS connection, or the
 /// socket's.
 pub fn writer(self: *Connection) *std.Io.Writer {
-    if (self.tls) |*t| return &t.writer.interface;
+    if (self.tls) |t| return &t.writer.interface;
     return &self.stream_writer.interface;
 }
 
 /// The cause of the last failed read, which the reader reports as
 /// `error.ReadFailed` (used by `Reply`).
 pub fn readError(self: *const Connection) ?Reply.Error {
-    if (self.tls) |*t| {
+    if (self.tls) |t| {
         const err = t.reader.err orelse return null;
         // ztls only saw the socket fail.
         if (err == error.ReadFailed) return self.stream_reader.err;
@@ -209,7 +233,7 @@ pub fn readError(self: *const Connection) ?Reply.Error {
 /// The cause of the last failed write, which the writer reports as
 /// `error.WriteFailed`.
 fn writeError(self: *const Connection) ?Error {
-    if (self.tls) |*t| {
+    if (self.tls) |t| {
         const err = t.writer.err orelse return null;
         if (err == error.WriteFailed) return self.stream_writer.err;
         return err;
@@ -233,9 +257,9 @@ fn ioTimeout(duration: ?std.Io.Duration) std.Io.Timeout {
 }
 
 pub fn close(self: *Connection) void {
-    if (self.tls) |*t| {
+    if (self.tls) |t| {
         t.conn.deinit();
-        self.gpa.free(t.buffer);
+        t.destroy(self.gpa);
     }
     self.stream.close(self.io);
     self.gpa.free(self.read_buffer);
