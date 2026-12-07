@@ -44,6 +44,14 @@ pub const Options = struct {
     connect_timeout: std.Io.Timeout = .none,
     read_timeout: std.Io.Timeout = .none,
     write_timeout: std.Io.Timeout = .none,
+    /// The ACL user to authenticate as. It's only sent with `password`. Null
+    /// authenticates as the default user, which is what `requirepass`
+    /// protects.
+    username: ?[]const u8 = null,
+    /// If set, the connection sends AUTH right after connecting. Any error
+    /// reply to it, such as a wrong password or a server without one, is
+    /// `error.AuthenticationFailed`.
+    password: ?[]const u8 = null,
 };
 
 pub const Error = Reply.Error || std.Io.Writer.Error || std.Io.net.Stream.Writer.Error || error{ConnectionBroken};
@@ -88,6 +96,18 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
         .writer = writer,
         .read_buffer = read_buffer,
         .write_buffer = write_buffer,
+    };
+
+    if (options.password) |password| try self.auth(options.username, password);
+}
+
+/// AUTH [username] password - Authenticate the connection. Any error reply
+/// is `error.AuthenticationFailed`.
+fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
+    const args: []const []const u8 = if (username) |user| &.{ "AUTH", user, password } else &.{ "AUTH", password };
+    self.command(args, protocol.readOk, .{}) catch |err| switch (err) {
+        error.RedisError => return error.AuthenticationFailed,
+        else => |e| return e,
     };
 }
 
@@ -1169,6 +1189,34 @@ test "simple get/set" {
 
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("test_value", value.?);
+}
+
+test "auth" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The default user, protected by requirepass.
+    {
+        var conn: Connection = undefined;
+        try conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{ .password = "secret" });
+        defer conn.close();
+        try conn.ping();
+    }
+    // An ACL user.
+    {
+        var conn: Connection = undefined;
+        try conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{ .username = "alice", .password = "wonderland" });
+        defer conn.close();
+        try conn.ping();
+    }
+    // Rejected credentials fail the connect, without leaking anything.
+    var conn: Connection = undefined;
+    try std.testing.expectError(error.AuthenticationFailed, conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{ .password = "wrong" }));
+    try std.testing.expectError(error.AuthenticationFailed, conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{ .username = "alice", .password = "secret" }));
+    // Without a password, the server rejects commands.
+    try conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{});
+    defer conn.close();
+    try std.testing.expectError(error.RedisError, conn.ping());
 }
 
 test "get borrows the value" {

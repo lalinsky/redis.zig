@@ -23,6 +23,8 @@ pub const Options = struct {
     connect_timeout: std.Io.Timeout = .none,
     read_timeout: std.Io.Timeout = .none,
     write_timeout: std.Io.Timeout = .none,
+    username: ?[]const u8 = null,
+    password: ?[]const u8 = null,
 };
 
 pub fn init(gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Options) Pool {
@@ -38,6 +40,8 @@ pub fn init(gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Op
             .connect_timeout = options.connect_timeout,
             .read_timeout = options.read_timeout,
             .write_timeout = options.write_timeout,
+            .username = options.username,
+            .password = options.password,
         },
     };
 }

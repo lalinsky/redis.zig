@@ -29,6 +29,15 @@ pub const Options = struct {
     connect_timeout: std.Io.Timeout = .none,
     read_timeout: std.Io.Timeout = .none,
     write_timeout: std.Io.Timeout = .none,
+    /// The ACL user to authenticate as; see `password`. Null authenticates
+    /// as the default user, which is what `requirepass` protects.
+    username: ?[]const u8 = null,
+    /// If set, each connection sends AUTH right after connecting. Any error
+    /// reply to it, such as a wrong password or a server without one, is
+    /// `error.AuthenticationFailed`, which isn't retried. `username` is only
+    /// sent with a password. The client keeps a reference to `username` and `password`,
+    /// so they have to stay valid until `deinit`.
+    password: ?[]const u8 = null,
     /// How many times a command is sent again on a new connection after its
     /// connection broke (an error while reading or writing, other than a
     /// cancelation). The command may already have run when the error
@@ -60,6 +69,8 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
         .connect_timeout = options.connect_timeout,
         .read_timeout = options.read_timeout,
         .write_timeout = options.write_timeout,
+        .username = options.username,
+        .password = options.password,
     };
 
     return .{
@@ -183,9 +194,11 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
 
 /// Decide whether to try again after `err`, and if so, count the attempt and
 /// wait. A canceled task is never retried: `error.Canceled` is reported only
-/// once, so retrying would lose the cancelation.
+/// once, so retrying would lose the cancelation. Neither is a rejected
+/// password, which would only be rejected again.
 fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.Io.Cancelable!bool {
-    if (err == error.Canceled or attempts.* >= self.retry_attempts) return false;
+    if (err == error.Canceled or err == error.AuthenticationFailed) return false;
+    if (attempts.* >= self.retry_attempts) return false;
     attempts.* += 1;
     log.debug("{s}:{d} {s} failed: {}, retry {d}/{d}", .{
         self.host,
@@ -901,6 +914,28 @@ test "Client get/set" {
     try std.testing.expectEqualStrings("client_test_value", value.?);
 }
 
+test "Client auth" {
+    const io = std.testing.io;
+    var client = try Client.init(std.testing.allocator, io, "127.0.0.1:26380", .{ .username = "alice", .password = "wonderland" });
+    defer client.deinit();
+
+    try client.set("client_auth_key", "v", .none);
+    {
+        // Through query, which takes the other path to a pooled connection.
+        var value = try client.get("client_auth_key");
+        defer value.deinit();
+        try std.testing.expectEqualStrings("v", value.value.?);
+    }
+
+    // A rejected password isn't retried: with a retry, this would wait.
+    var rejected = try Client.init(std.testing.allocator, io, "127.0.0.1:26380", .{ .password = "wrong", .retry_interval = .fromSeconds(5) });
+    defer rejected.deinit();
+    const start = std.Io.Clock.awake.now(io);
+    try std.testing.expectError(error.AuthenticationFailed, rejected.ping());
+    try std.testing.expectError(error.AuthenticationFailed, rejected.get("client_auth_key"));
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+}
+
 test "Client get holds the connection until deinit" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
@@ -1198,12 +1233,14 @@ test "canceling a query isn't retried" {
     try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
 }
 
-test "a canceled operation isn't retried" {
+test "a canceled operation or a rejected password isn't retried" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .retry_attempts = 2 });
     defer client.deinit();
 
     var attempts: usize = 0;
     try std.testing.expect(!try client.retry(&attempts, "operation", error.Canceled));
+    try std.testing.expectEqual(0, attempts);
+    try std.testing.expect(!try client.retry(&attempts, "acquire", error.AuthenticationFailed));
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(try client.retry(&attempts, "operation", error.ConnectionResetByPeer));
     try std.testing.expectEqual(1, attempts);

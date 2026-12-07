@@ -4,3 +4,8 @@ services:
     ports:
       - "26379:6379"
     command: ["redis-server", "--save", "", "--appendonly", "no"]
+  redis-auth:
+    image: redis:7-alpine
+    ports:
+      - "26380:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "secret", "--user", "alice", "on", ">wonderland", "~*", "&*", "+@all"]
