@@ -191,6 +191,7 @@ pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error |
 /// `connect_timeout`, limits the handshake.
 pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Options) !void {
     if (options.read_buffer_size < min_read_buffer_size) return error.ReadBufferTooSmall;
+    if (options.tls != null and !ztls.enabled) return error.TlsNotEnabled;
 
     const connect_options: std.Io.net.IpAddress.ConnectOptions = .{
         .mode = .stream,
@@ -234,7 +235,9 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
         t.conn = ztls.client(&self.stream_reader.interface, &self.stream_writer.interface, .{
             .io = io,
             .gpa = gpa,
-            .host = ctx.server_name orelse host,
+            // The zone of an IPv6 address, as in `fe80::1%eth0`, is the
+            // local interface, not part of the server's identity.
+            .host = ctx.server_name orelse host[0 .. std.mem.indexOfScalar(u8, host, '%') orelse host.len],
             .root_ca = if (ctx.trust) |*trust| trust else null,
             .auth = if (ctx.cert) |*cert| cert else null,
             .insecure_skip_verify = ctx.insecure_skip_verify,
@@ -2398,7 +2401,7 @@ test "TLS" {
     defer ctx.deinit(gpa);
 
     // The certificate is for localhost, 127.0.0.1 and ::1.
-    inline for (.{ "localhost", "127.0.0.1", "::1" }) |host| {
+    inline for (.{ "localhost", "127.0.0.1", "::1", "::1%lo" }) |host| {
         var conn: Connection = undefined;
         try conn.connect(gpa, io, host, testing.node_tls, .{ .tls = &ctx });
         defer conn.close();

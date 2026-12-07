@@ -126,6 +126,7 @@ defer ctx.deinit(allocator);
 
 var conn: redis.Connection = undefined;
 try conn.connect(allocator, io, "redis.example.com", 6379, .{ .tls = &ctx });
+defer conn.close();
 ```
 
 `read_timeout`, not `connect_timeout`, limits the handshake.
