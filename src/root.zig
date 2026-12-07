@@ -4,7 +4,6 @@ const Allocator = std.mem.Allocator;
 pub const Client = @import("Client.zig");
 pub const Connection = @import("Connection.zig");
 pub const Pipeline = @import("Pipeline.zig");
-pub const Pool = @import("Pool.zig");
 pub const Reply = @import("Reply.zig");
 
 // Re-export types
@@ -46,11 +45,11 @@ test {
     _ = Client;
     _ = Connection;
     _ = Pipeline;
-    _ = Pool;
     _ = Reply;
     _ = @import("protocol.zig");
     _ = @import("iterator.zig");
     _ = @import("borrowed.zig");
     _ = @import("stream.zig");
+    _ = @import("resource_pool.zig");
     _ = @import("testing.zig");
 }

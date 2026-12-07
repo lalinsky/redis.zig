@@ -9,7 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const Connection = @import("Connection.zig");
-const Pool = @import("Pool.zig");
+const Pool = @import("Client.zig").Pool;
 const Reply = @import("Reply.zig");
 
 const Pipeline = @This();
@@ -53,7 +53,7 @@ pub fn deinit(self: *Pipeline) void {
         self.conn.broken = true;
     }
     if (self.pool) |pool| {
-        pool.release(self.conn, !self.conn.broken);
+        if (self.conn.broken) pool.discard(self.conn) else pool.release(self.conn);
     }
 }
 

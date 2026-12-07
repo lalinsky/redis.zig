@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Connection = @import("Connection.zig");
 const Pipeline = @import("Pipeline.zig");
-const Pool = @import("Pool.zig");
+const resource_pool = @import("resource_pool.zig");
 const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
 const protocol = @import("protocol.zig");
@@ -14,6 +14,49 @@ const log = std.log.scoped(.redis);
 
 const Client = @This();
 
+/// The pool of connections a client runs its commands on.
+pub const Pool = resource_pool.ResourcePool(Connection, Connector);
+
+/// A host and a port, formatted as `host:port`, with an IPv6 address in
+/// brackets.
+pub const Server = struct {
+    host: []const u8,
+    port: u16,
+
+    pub fn format(self: Server, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.mem.indexOfScalar(u8, self.host, ':') != null) {
+            try writer.print("[{s}]:{d}", .{ self.host, self.port });
+        } else {
+            try writer.print("{s}:{d}", .{ self.host, self.port });
+        }
+    }
+};
+
+/// Opens and closes the pool's connections.
+pub const Connector = struct {
+    gpa: Allocator,
+    io: std.Io,
+    server: Server,
+    options: Connection.Options,
+
+    pub fn open(self: *Connector) !*Connection {
+        log.debug("{f} opening a connection", .{self.server});
+        const conn = try self.gpa.create(Connection);
+        errdefer self.gpa.destroy(conn);
+        conn.connect(self.gpa, self.io, self.server.host, self.server.port, self.options) catch |err| {
+            log.debug("{f} failed to connect: {}", .{ self.server, err });
+            return err;
+        };
+        return conn;
+    }
+
+    pub fn close(self: *Connector, conn: *Connection) void {
+        log.debug("{f} closing a connection", .{self.server});
+        conn.close();
+        self.gpa.destroy(conn);
+    }
+};
+
 gpa: Allocator,
 io: std.Io,
 host: []const u8,
@@ -23,7 +66,25 @@ retry_attempts: usize,
 retry_interval: std.Io.Duration,
 
 pub const Options = struct {
-    max_idle: usize = 2,
+    /// The most connections open at once: idle, in use or being opened. At
+    /// least 1, or `init` returns `error.InvalidPoolSize`. A command that
+    /// finds them all in use waits for one, in order with the others. A task
+    /// that holds a connection, such as with an open iterator, and runs
+    /// another command needs a second one, so it can wait for itself until
+    /// `acquire_timeout`, or forever without one.
+    max_size: usize = 16,
+    /// The most idle connections kept for reuse. Null keeps up to
+    /// `max_size`.
+    max_idle: ?usize = null,
+    /// How long a command waits for a connection when `max_size` are in use,
+    /// or null to wait as long as it takes. Then it returns
+    /// `error.PoolTimeout`, which isn't retried. Connecting, once there's room
+    /// for a new connection, is limited by `connect_timeout` instead.
+    acquire_timeout: ?std.Io.Duration = .fromSeconds(10),
+    /// Idle connections older than this are closed instead of reused, or
+    /// null to keep them. Set it below the server's `timeout` setting, if it
+    /// has one, to avoid reusing connections the server closed.
+    max_idle_time: ?std.Io.Duration = null,
     /// At least `Connection.min_read_buffer_size`, or `init` returns
     /// `error.ReadBufferTooSmall`.
     read_buffer_size: usize = 4096,
@@ -72,16 +133,21 @@ pub const KeyType = Connection.KeyType;
 pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !Client {
     const host, const port = parseServer(server) orelse return error.InvalidServer;
     if (options.read_buffer_size < Connection.min_read_buffer_size) return error.ReadBufferTooSmall;
+    if (options.max_size == 0) return error.InvalidPoolSize;
 
-    const pool_opts: Pool.Options = .{
-        .max_idle = options.max_idle,
-        .read_buffer_size = options.read_buffer_size,
-        .write_buffer_size = options.write_buffer_size,
-        .connect_timeout = options.connect_timeout,
-        .read_timeout = options.read_timeout,
-        .write_timeout = options.write_timeout,
-        .username = options.username,
-        .password = options.password,
+    const connector: Connector = .{
+        .gpa = gpa,
+        .io = io,
+        .server = .{ .host = host, .port = port },
+        .options = .{
+            .read_buffer_size = options.read_buffer_size,
+            .write_buffer_size = options.write_buffer_size,
+            .connect_timeout = options.connect_timeout,
+            .read_timeout = options.read_timeout,
+            .write_timeout = options.write_timeout,
+            .username = options.username,
+            .password = options.password,
+        },
     };
 
     return .{
@@ -89,7 +155,12 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
         .io = io,
         .host = host,
         .port = port,
-        .pool = Pool.init(gpa, io, host, port, pool_opts),
+        .pool = try .init(gpa, io, connector, .{
+            .max_size = options.max_size,
+            .max_idle = options.max_idle,
+            .acquire_timeout = options.acquire_timeout,
+            .max_idle_time = options.max_idle_time,
+        }),
         .retry_attempts = options.retry_attempts,
         .retry_interval = options.retry_interval,
     };
@@ -160,7 +231,7 @@ fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply
             result.pool = &self.pool;
             return result;
         } else |err| {
-            self.pool.release(conn, false);
+            self.pool.discard(conn);
             if (try self.retry(&attempts, "query", err)) continue;
             return err;
         }
@@ -185,7 +256,7 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
             return err;
         };
         var ok = false;
-        defer self.pool.release(conn, ok);
+        defer if (ok) self.pool.release(conn) else self.pool.discard(conn);
 
         log.debug("{f} calling operation", .{self.address()});
         const result = @call(.auto, func, .{conn} ++ args) catch |err| {
@@ -203,17 +274,18 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
     }
 }
 
-/// Decide whether to try again after `err`, and if so, count the attempt and
-/// wait. A canceled task is never retried: `error.Canceled` is reported only
-/// once, so retrying would lose the cancelation. Neither is a rejected
-/// password, which would only be rejected again.
-fn address(self: *const Client) Pool.Server {
+fn address(self: *const Client) Server {
     return .{ .host = self.host, .port = self.port };
 }
 
+/// Decide whether to try again after `err`, and if so, count the attempt and
+/// wait. A canceled task is never retried: `error.Canceled` is reported only
+/// once, so retrying would lose the cancelation. Neither is a rejected
+/// password, which would only be rejected again, nor a timeout waiting for
+/// a connection from the pool, which would only wait again.
 fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.Io.Cancelable!bool {
     switch (err) {
-        error.Canceled, error.AuthenticationFailed => return false,
+        error.Canceled, error.AuthenticationFailed, error.PoolTimeout => return false,
         else => {},
     }
     if (attempts.* >= self.retry_attempts) return false;
@@ -920,6 +992,12 @@ pub fn dbsize(self: *Client) !i64 {
 
 // --- Tests ---
 
+test "Server format" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("localhost:6379", try std.fmt.bufPrint(&buf, "{f}", .{Server{ .host = "localhost", .port = 6379 }}));
+    try std.testing.expectEqualStrings("[::1]:6379", try std.fmt.bufPrint(&buf, "{f}", .{Server{ .host = "::1", .port = 6379 }}));
+}
+
 test "parseServer" {
     const cases = [_]struct { []const u8, ?[]const u8, u16 }{
         .{ "localhost:6379", "localhost", 6379 },
@@ -1005,10 +1083,10 @@ test "Client get holds the connection until deinit" {
     {
         var value = try client.get("client_borrowed");
         defer value.deinit();
-        try std.testing.expect(client.pool.isEmpty());
+        try std.testing.expect(client.pool.stats().idle == 0);
         try std.testing.expectEqualStrings("value", value.value.?);
     }
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
 
     // An error reply releases the connection too.
     _ = try client.del(&.{"client_borrowed_list"});
@@ -1017,7 +1095,7 @@ test "Client get holds the connection until deinit" {
         reply.deinit();
     }
     try std.testing.expectError(error.RedisError, client.get("client_borrowed_list"));
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
 }
 
 test "Client get non-existent returns null" {
@@ -1075,14 +1153,14 @@ test "Client del/exists with too many keys" {
     try std.testing.expectError(error.TooManyKeys, exists_result);
 
     // Nothing was sent, so the connection went back to the pool.
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
 }
 
 test "Client closes the connection of a pipeline dropped with queued commands" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
     try client.set("client_pipe_drop", "1", .none);
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
 
     {
         var pipe = try client.pipeline();
@@ -1093,7 +1171,7 @@ test "Client closes the connection of a pipeline dropped with queued commands" {
 
     // The queued command was never sent, but its bytes were in the
     // connection's buffer, so the connection was closed.
-    try std.testing.expect(client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle == 0);
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("1", (try client.getBuf(&buf, "client_pipe_drop")).?);
 
@@ -1107,7 +1185,7 @@ test "Client closes the connection of a pipeline dropped with queued commands" {
         try std.testing.expectEqual(2, results[0].integer);
     }
     // An executed pipeline gives the connection back.
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
 }
 
 test "Client connection reused after RedisError" {
@@ -1126,7 +1204,7 @@ test "Client connection reused after RedisError" {
     try std.testing.expectEqualStrings("not_a_number", value.?);
 
     // Verify connection was reused
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
 }
 
 test "Client scan returns each page's connection to the pool" {
@@ -1147,7 +1225,7 @@ test "Client scan returns each page's connection to the pool" {
         if (cursor == 0) break;
     }
     try std.testing.expect(count >= 20);
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
     for (0..20) |i| _ = try client.del(&.{try std.fmt.bufPrint(&name_buf, "client_scan:{d}", .{i})});
 }
 
@@ -1161,7 +1239,7 @@ test "Client keeps the connection when getBuf runs out of space" {
     try std.testing.expectError(error.ValueTooLarge, client.getBuf(&buf, "client_getbuf_key"));
 
     // The value was skipped, so the connection went back to the pool.
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
     try client.ping();
 }
 
@@ -1176,13 +1254,13 @@ test "Client query returns the connection when the reply is closed early" {
         var reply = try client.query("MGET", &.{ "client_query_a", "client_query_missing", "client_query_b" });
         defer reply.deinit();
 
-        try std.testing.expect(client.pool.isEmpty());
+        try std.testing.expect(client.pool.stats().idle == 0);
         try std.testing.expectEqual(3, try reply.readArray());
         try std.testing.expectEqualStrings("1", (try reply.readString()).?);
         // Stop here. deinit skips the rest.
     }
 
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("2", (try client.getBuf(&buf, "client_query_b")).?);
 
@@ -1216,7 +1294,7 @@ test "Client query keeps the connection after a value too large to borrow" {
     };
     try std.testing.expectError(error.ValueTooLarge, S.read(&client));
 
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
     try client.ping();
 }
 
@@ -1233,7 +1311,7 @@ test "Client iterators hold the connection until deinit" {
     {
         var it = try client.hgetall("client_iter_hash");
         defer it.deinit();
-        try std.testing.expect(client.pool.isEmpty());
+        try std.testing.expect(client.pool.stats().idle == 0);
 
         // Another command meanwhile runs on another connection.
         try std.testing.expectEqual(2, try client.hlen("client_iter_hash"));
@@ -1244,7 +1322,7 @@ test "Client iterators hold the connection until deinit" {
         try std.testing.expect(pair.field.len == 1);
         // Stop early. deinit skips the rest.
     }
-    try std.testing.expect(!client.pool.isEmpty());
+    try std.testing.expect(client.pool.stats().idle > 0);
 
     var values = try client.mget(&.{ "client_iter_missing", "client_iter_missing" });
     defer values.deinit();
@@ -1294,7 +1372,28 @@ test "canceling a query isn't retried" {
     try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
 }
 
-test "a canceled operation or a rejected password isn't retried" {
+test "Client waits for a connection when max_size are in use" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{
+        .max_size = 1,
+        .acquire_timeout = .fromMilliseconds(50),
+    });
+    defer client.deinit();
+
+    _ = try client.del(&.{"client_pool_list"});
+    _ = try client.rpush("client_pool_list", &.{ "a", "b" });
+    {
+        // The iterator holds the only connection, so a command run meanwhile
+        // can't get one.
+        var it = try client.lrange("client_pool_list", 0, -1);
+        defer it.deinit();
+        try std.testing.expectError(error.PoolTimeout, client.ping());
+        try std.testing.expectEqualStrings("a", (try it.next()).?);
+    }
+    try client.ping();
+    try std.testing.expectEqual(resource_pool.Stats{ .open = 1, .idle = 1, .waiting = 0 }, client.pool.stats());
+}
+
+test "a canceled operation, a rejected password or a pool timeout isn't retried" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .retry_attempts = 2 });
     defer client.deinit();
 
@@ -1302,6 +1401,7 @@ test "a canceled operation or a rejected password isn't retried" {
     try std.testing.expect(!try client.retry(&attempts, "operation", error.Canceled));
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.AuthenticationFailed));
+    try std.testing.expect(!try client.retry(&attempts, "acquire", error.PoolTimeout));
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(try client.retry(&attempts, "operation", error.ConnectionResetByPeer));
     try std.testing.expectEqual(1, attempts);
