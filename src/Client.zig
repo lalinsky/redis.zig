@@ -65,6 +65,10 @@ pub const MemberScore = Connection.MemberScore;
 pub const KeyValue = Connection.KeyValue;
 pub const KeyType = Connection.KeyType;
 
+/// Create a client for the Redis server at `server`, given as `host:port`.
+/// The host is a host name or an IP address, with an IPv6 address in
+/// brackets: `localhost:6379`, `127.0.0.1:6379` or `[::1]:6379`. Connections
+/// are made when commands need them.
 pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !Client {
     const host, const port = parseServer(server) orelse return error.InvalidServer;
     if (options.read_buffer_size < Connection.min_read_buffer_size) return error.ReadBufferTooSmall;
@@ -175,7 +179,7 @@ fn startQuery(conn: *Connection, name: []const u8, args: []const []const u8) !Re
 fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
     var attempts: usize = 0;
     while (true) {
-        log.debug("{s}:{d} attempt {d}", .{ self.host, self.port, attempts });
+        log.debug("{f} attempt {d}", .{ self.address(), attempts });
         const conn = self.pool.acquire() catch |err| {
             if (try self.retry(&attempts, "acquire", err)) continue;
             return err;
@@ -183,9 +187,9 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
         var ok = false;
         defer self.pool.release(conn, ok);
 
-        log.debug("{s}:{d} calling operation", .{ self.host, self.port });
+        log.debug("{f} calling operation", .{self.address()});
         const result = @call(.auto, func, .{conn} ++ args) catch |err| {
-            log.debug("{s}:{d} operation error: {}", .{ self.host, self.port, err });
+            log.debug("{f} operation error: {}", .{ self.address(), err });
             // An error that left the connection in step with the server
             // (a Redis error, out of memory, a value of the wrong type) is
             // the command's answer. Only a broken connection is retried.
@@ -193,7 +197,7 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
             if (!ok and try self.retry(&attempts, "operation", err)) continue;
             return err;
         };
-        log.debug("{s}:{d} operation success", .{ self.host, self.port });
+        log.debug("{f} operation success", .{self.address()});
         ok = true;
         return result;
     }
@@ -203,13 +207,19 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
 /// wait. A canceled task is never retried: `error.Canceled` is reported only
 /// once, so retrying would lose the cancelation. Neither is a rejected
 /// password, which would only be rejected again.
+fn address(self: *const Client) Pool.Server {
+    return .{ .host = self.host, .port = self.port };
+}
+
 fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.Io.Cancelable!bool {
-    if (err == error.Canceled or err == error.AuthenticationFailed) return false;
+    switch (err) {
+        error.Canceled, error.AuthenticationFailed => return false,
+        else => {},
+    }
     if (attempts.* >= self.retry_attempts) return false;
     attempts.* += 1;
-    log.debug("{s}:{d} {s} failed: {}, retry {d}/{d}", .{
-        self.host,
-        self.port,
+    log.debug("{f} {s} failed: {}, retry {d}/{d}", .{
+        self.address(),
         what,
         err,
         attempts.*,
@@ -224,11 +234,35 @@ fn ReturnType(comptime func: anytype) type {
     return @typeInfo(Return).error_union.payload;
 }
 
+/// Split `host:port`. An IPv6 address is written in brackets, as in
+/// `[::1]:6379`, and is returned without them. A host that can't be
+/// connected to, such as a malformed host name, is rejected.
 fn parseServer(server: []const u8) ?struct { []const u8, u16 } {
     const colon_pos = std.mem.lastIndexOfScalar(u8, server, ':') orelse return null;
     const host = server[0..colon_pos];
-    const port = std.fmt.parseInt(u16, server[colon_pos + 1 ..], 10) catch return null;
+    const port_text = server[colon_pos + 1 ..];
+    // Only digits: parseInt would also take a sign or underscores.
+    if (port_text.len == 0 or !allDigits(port_text)) return null;
+    const port = std.fmt.parseInt(u16, port_text, 10) catch return null;
+    if (port == 0) return null;
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        const ip6 = host[1 .. host.len - 1];
+        // An interface, as in `fe80::1%eth0`, is checked when connecting.
+        _ = std.Io.net.IpAddress.parseIp6(ip6, port) catch |err| switch (err) {
+            error.UnresolvedScope => {},
+            else => return null,
+        };
+        return .{ ip6, port };
+    }
+    // A host name or an IPv4 address. An IPv6 address without brackets is
+    // rejected here too, since its port is ambiguous.
+    std.Io.net.HostName.validate(host) catch return null;
     return .{ host, port };
+}
+
+fn allDigits(s: []const u8) bool {
+    for (s) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
 }
 
 // --- String commands ---
@@ -887,23 +921,43 @@ pub fn dbsize(self: *Client) !i64 {
 // --- Tests ---
 
 test "parseServer" {
-    {
-        const result = parseServer("localhost:6379");
-        try std.testing.expect(result != null);
-        try std.testing.expectEqualStrings("localhost", result.?[0]);
-        try std.testing.expectEqual(6379, result.?[1]);
-    }
-    {
-        const result = parseServer("invalid");
-        try std.testing.expect(result == null);
+    const cases = [_]struct { []const u8, ?[]const u8, u16 }{
+        .{ "localhost:6379", "localhost", 6379 },
+        .{ "127.0.0.1:6379", "127.0.0.1", 6379 },
+        .{ "[::1]:6379", "::1", 6379 },
+        .{ "[fe80::1%eth0]:6380", "fe80::1%eth0", 6380 },
+        .{ "invalid", null, 0 },
+        .{ ":6379", null, 0 },
+        .{ "[]:6379", null, 0 },
+        .{ "localhost:", null, 0 },
+        .{ "localhost:0", null, 0 },
+        .{ "localhost:65536", null, 0 },
+        .{ "localhost:+6379", null, 0 },
+        .{ "localhost:6_379", null, 0 },
+        .{ "foo_bar:6379", null, 0 },
+        .{ "[localhost]:6379", null, 0 },
+        .{ "[127.0.0.1]:6379", null, 0 },
+        .{ "[[::1]]:6379", null, 0 },
+        // The port of an IPv6 address without brackets is ambiguous.
+        .{ "::1:6379", null, 0 },
+        .{ "[::1:6379", null, 0 },
+    };
+    for (cases) |case| {
+        const server, const host, const port = case;
+        const result = parseServer(server);
+        if (host) |h| {
+            try std.testing.expectEqualStrings(h, result.?[0]);
+            try std.testing.expectEqual(port, result.?[1]);
+        } else {
+            try std.testing.expectEqual(null, result);
+        }
     }
 }
 
-test "parseServer ipv6" {
-    const result = parseServer("[::1]:6379");
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings("[::1]", result.?[0]);
-    try std.testing.expectEqual(6379, result.?[1]);
+test "Client connects to an IPv6 address" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "[::1]:26379", .{});
+    defer client.deinit();
+    try client.ping();
 }
 
 const testing = @import("testing.zig");
