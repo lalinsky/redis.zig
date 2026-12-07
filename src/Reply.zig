@@ -50,7 +50,7 @@ pub const Error = error{
     ValueTooLarge,
     /// All values of the reply were read.
     EndOfReply,
-} || std.Io.Reader.Error || std.Io.Reader.DelimiterError || std.Io.net.Stream.Reader.Error;
+} || std.Io.Reader.Error || std.Io.Reader.DelimiterError || @import("stream.zig").Reader.Error;
 
 /// The type of the next value.
 pub const Kind = enum { simple_string, err, integer, bulk_string, array };

@@ -5,6 +5,7 @@ const Pipeline = @import("Pipeline.zig");
 const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
 const borrowed = @import("borrowed.zig");
+const stream_io = @import("stream.zig");
 const BorrowedString = borrowed.BorrowedString;
 const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 
@@ -26,8 +27,8 @@ node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
 io: std.Io,
 stream: std.Io.net.Stream,
-reader: std.Io.net.Stream.Reader,
-writer: std.Io.net.Stream.Writer,
+reader: stream_io.Reader,
+writer: stream_io.Writer,
 read_buffer: []u8,
 write_buffer: []u8,
 /// Set while a `Reply` is reading from the connection.
@@ -42,8 +43,16 @@ pub const Options = struct {
     read_buffer_size: usize = 4096,
     write_buffer_size: usize = 4096,
     connect_timeout: std.Io.Timeout = .none,
-    read_timeout: std.Io.Timeout = .none,
-    write_timeout: std.Io.Timeout = .none,
+    /// The longest each read from the server may wait, or null to wait
+    /// forever. A read that runs out of time breaks the connection with
+    /// `error.Timeout`. It has to be longer than the timeout of blocking
+    /// commands such as BLPOP. Timeouts need an `Io` that runs network
+    /// operations in a batch, such as `Io.Threaded`.
+    read_timeout: ?std.Io.Duration = null,
+    /// The longest each write to the server may wait, or null to wait
+    /// forever. A write that runs out of time breaks the connection with
+    /// `error.Timeout`.
+    write_timeout: ?std.Io.Duration = null,
     /// The ACL user to authenticate as. It's only sent with `password`. Null
     /// authenticates as the default user, which is what `requirepass`
     /// protects.
@@ -54,7 +63,7 @@ pub const Options = struct {
     password: ?[]const u8 = null,
 };
 
-pub const Error = Reply.Error || std.Io.Writer.Error || std.Io.net.Stream.Writer.Error || error{ConnectionBroken};
+pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error || error{ConnectionBroken};
 
 pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Options) !void {
     const stream = try (try std.Io.net.HostName.init(host)).connect(io, port, .{
@@ -69,31 +78,12 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
     const write_buffer = try gpa.alloc(u8, options.write_buffer_size);
     errdefer gpa.free(write_buffer);
 
-    var reader = stream.reader(io, read_buffer);
-    var writer = stream.writer(io, write_buffer);
-
-    if (options.read_timeout != .none) {
-        if (@hasField(std.Io.net.Stream.Reader, "timeout")) {
-            reader.timeout = options.read_timeout;
-        } else {
-            @panic("read_timeout is set but std.Io.net.Stream.Reader does not support timeouts yet, see https://codeberg.org/ziglang/zig/issues/32166");
-        }
-    }
-
-    if (options.write_timeout != .none) {
-        if (@hasField(std.Io.net.Stream.Writer, "timeout")) {
-            writer.timeout = options.write_timeout;
-        } else {
-            @panic("write_timeout is set but std.Io.net.Stream.Writer does not support timeouts yet, see https://codeberg.org/ziglang/zig/issues/32166");
-        }
-    }
-
     self.* = .{
         .gpa = gpa,
         .io = io,
         .stream = stream,
-        .reader = reader,
-        .writer = writer,
+        .reader = .init(stream, io, read_buffer, ioTimeout(options.read_timeout)),
+        .writer = .init(stream, io, write_buffer, ioTimeout(options.write_timeout)),
         .read_buffer = read_buffer,
         .write_buffer = write_buffer,
     };
@@ -109,6 +99,11 @@ fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
         error.RedisError => return error.AuthenticationFailed,
         else => |e| return e,
     };
+}
+
+fn ioTimeout(duration: ?std.Io.Duration) std.Io.Timeout {
+    const d = duration orelse return .none;
+    return .{ .duration = .{ .raw = d, .clock = .awake } };
 }
 
 pub fn close(self: *Connection) void {
@@ -1703,6 +1698,23 @@ test "lists" {
     var it = try conn.rpopCount("list_cmds", 5);
     defer it.deinit();
     try std.testing.expectEqual(null, try it.next());
+}
+
+test "read_timeout breaks a connection that waits too long" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{
+        .read_timeout = .fromMilliseconds(100),
+        .write_timeout = .fromMilliseconds(100),
+    });
+    defer conn.close();
+
+    // Replies that come at once are read as usual.
+    try conn.ping();
+
+    // BLPOP waits longer than the read timeout.
+    _ = try conn.del(&.{"read_timeout_list"});
+    try std.testing.expectError(error.Timeout, conn.blpopAlloc(std.testing.allocator, &.{"read_timeout_list"}, .fromSeconds(5)));
+    try std.testing.expectError(error.ConnectionBroken, conn.ping());
 }
 
 test "blpop and brpop" {
