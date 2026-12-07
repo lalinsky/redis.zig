@@ -60,6 +60,23 @@ Commands are named after the Redis commands, in lowercase (`hgetall`,
 XX or GET option. `Alloc`, `Buf`, `Count` and `WithScores` suffixes mark
 variants of the same command, and `keyType` stands for TYPE, a keyword in Zig.
 
+### Authentication
+
+For a server with a password (`requirepass`), or an ACL user, pass them in
+the options. Each connection sends AUTH right after connecting:
+
+```zig
+var client = try redis.Client.init(allocator, io, "localhost:6379", .{
+    .username = "alice", // optional, null for the default user
+    .password = "secret",
+});
+```
+
+A rejected password or username returns `error.AuthenticationFailed`, which
+isn't retried. The client keeps references to `username` and `password`, so
+they have to stay valid until `deinit`. Without TLS, the password is sent in
+cleartext.
+
 ### Memory
 
 Commands that return a single string, such as `get`, `hget`, `lpop` or
