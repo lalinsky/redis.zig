@@ -21,7 +21,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Connection = @import("Connection.zig");
-const Pool = @import("Pool.zig");
+const Pool = @import("Client.zig").Pool;
 const Value = @import("protocol.zig").Value;
 
 const Reply = @This();
@@ -88,7 +88,9 @@ pub fn deinit(self: *Reply) void {
     if (self.conn) |conn| {
         conn.reply_open = false;
         if (self.broken) conn.broken = true;
-        if (self.pool) |pool| pool.release(conn, !conn.broken);
+        if (self.pool) |pool| {
+            if (conn.broken) pool.discard(conn) else pool.release(conn);
+        }
     }
     self.* = undefined;
 }

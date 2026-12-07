@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Connection = @import("Connection.zig");
 const Pipeline = @import("Pipeline.zig");
-const Pool = @import("Pool.zig");
+const resource_pool = @import("resource_pool.zig");
 const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
 const protocol = @import("protocol.zig");
@@ -13,6 +13,49 @@ const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 const log = std.log.scoped(.redis);
 
 const Client = @This();
+
+/// The pool of connections a client runs its commands on.
+pub const Pool = resource_pool.ResourcePool(Connection, Connector);
+
+/// A host and a port, formatted as `host:port`, with an IPv6 address in
+/// brackets.
+pub const Server = struct {
+    host: []const u8,
+    port: u16,
+
+    pub fn format(self: Server, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.mem.indexOfScalar(u8, self.host, ':') != null) {
+            try writer.print("[{s}]:{d}", .{ self.host, self.port });
+        } else {
+            try writer.print("{s}:{d}", .{ self.host, self.port });
+        }
+    }
+};
+
+/// Opens and closes the pool's connections.
+pub const Connector = struct {
+    gpa: Allocator,
+    io: std.Io,
+    server: Server,
+    options: Connection.Options,
+
+    pub fn open(self: *Connector) !*Connection {
+        log.debug("{f} opening a connection", .{self.server});
+        const conn = try self.gpa.create(Connection);
+        errdefer self.gpa.destroy(conn);
+        conn.connect(self.gpa, self.io, self.server.host, self.server.port, self.options) catch |err| {
+            log.debug("{f} failed to connect: {}", .{ self.server, err });
+            return err;
+        };
+        return conn;
+    }
+
+    pub fn close(self: *Connector, conn: *Connection) void {
+        log.debug("{f} closing a connection", .{self.server});
+        conn.close();
+        self.gpa.destroy(conn);
+    }
+};
 
 gpa: Allocator,
 io: std.Io,
@@ -92,18 +135,19 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
     if (options.read_buffer_size < Connection.min_read_buffer_size) return error.ReadBufferTooSmall;
     if (options.max_size == 0) return error.InvalidPoolSize;
 
-    const pool_opts: Pool.Options = .{
-        .max_size = options.max_size,
-        .max_idle = options.max_idle,
-        .acquire_timeout = options.acquire_timeout,
-        .max_idle_time = options.max_idle_time,
-        .read_buffer_size = options.read_buffer_size,
-        .write_buffer_size = options.write_buffer_size,
-        .connect_timeout = options.connect_timeout,
-        .read_timeout = options.read_timeout,
-        .write_timeout = options.write_timeout,
-        .username = options.username,
-        .password = options.password,
+    const connector: Connector = .{
+        .gpa = gpa,
+        .io = io,
+        .server = .{ .host = host, .port = port },
+        .options = .{
+            .read_buffer_size = options.read_buffer_size,
+            .write_buffer_size = options.write_buffer_size,
+            .connect_timeout = options.connect_timeout,
+            .read_timeout = options.read_timeout,
+            .write_timeout = options.write_timeout,
+            .username = options.username,
+            .password = options.password,
+        },
     };
 
     return .{
@@ -111,7 +155,12 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
         .io = io,
         .host = host,
         .port = port,
-        .pool = try Pool.init(gpa, io, host, port, pool_opts),
+        .pool = try .init(gpa, io, connector, .{
+            .max_size = options.max_size,
+            .max_idle = options.max_idle,
+            .acquire_timeout = options.acquire_timeout,
+            .max_idle_time = options.max_idle_time,
+        }),
         .retry_attempts = options.retry_attempts,
         .retry_interval = options.retry_interval,
     };
@@ -182,7 +231,7 @@ fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply
             result.pool = &self.pool;
             return result;
         } else |err| {
-            self.pool.release(conn, false);
+            self.pool.discard(conn);
             if (try self.retry(&attempts, "query", err)) continue;
             return err;
         }
@@ -207,7 +256,7 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
             return err;
         };
         var ok = false;
-        defer self.pool.release(conn, ok);
+        defer if (ok) self.pool.release(conn) else self.pool.discard(conn);
 
         log.debug("{f} calling operation", .{self.address()});
         const result = @call(.auto, func, .{conn} ++ args) catch |err| {
@@ -225,7 +274,7 @@ fn withConnection(self: *Client, comptime func: anytype, args: anytype) !ReturnT
     }
 }
 
-fn address(self: *const Client) Pool.Server {
+fn address(self: *const Client) Server {
     return .{ .host = self.host, .port = self.port };
 }
 
@@ -943,6 +992,12 @@ pub fn dbsize(self: *Client) !i64 {
 
 // --- Tests ---
 
+test "Server format" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("localhost:6379", try std.fmt.bufPrint(&buf, "{f}", .{Server{ .host = "localhost", .port = 6379 }}));
+    try std.testing.expectEqualStrings("[::1]:6379", try std.fmt.bufPrint(&buf, "{f}", .{Server{ .host = "::1", .port = 6379 }}));
+}
+
 test "parseServer" {
     const cases = [_]struct { []const u8, ?[]const u8, u16 }{
         .{ "localhost:6379", "localhost", 6379 },
@@ -1335,7 +1390,7 @@ test "Client waits for a connection when max_size are in use" {
         try std.testing.expectEqualStrings("a", (try it.next()).?);
     }
     try client.ping();
-    try std.testing.expectEqual(Pool.Stats{ .open = 1, .idle = 1, .waiting = 0 }, client.pool.stats());
+    try std.testing.expectEqual(resource_pool.Stats{ .open = 1, .idle = 1, .waiting = 0 }, client.pool.stats());
 }
 
 test "a canceled operation, a rejected password or a pool timeout isn't retried" {
