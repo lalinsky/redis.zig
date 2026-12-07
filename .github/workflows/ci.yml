@@ -11,7 +11,7 @@ jobs:
 
     strategy:
       matrix:
-        zig: [0.16.0, 0.17.0]
+        zig: [0.17.1]
 
     steps:
     - uses: actions/checkout@v4

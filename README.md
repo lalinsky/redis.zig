@@ -2,7 +2,7 @@
 
 A Redis client library for Zig, built on `std.Io` for async I/O.
 
-Works with Zig 0.16 and 0.17.
+Requires Zig 0.17.
 
 ## Features
 

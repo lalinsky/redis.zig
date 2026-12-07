@@ -29,8 +29,12 @@ pub const Options = struct {
     read_buffer_size: usize = 4096,
     write_buffer_size: usize = 4096,
     connect_timeout: std.Io.Timeout = .none,
-    read_timeout: std.Io.Timeout = .none,
-    write_timeout: std.Io.Timeout = .none,
+    /// See `Connection.Options.read_timeout`. It has to be longer than the
+    /// timeout of blocking commands such as BLPOP, or they break their
+    /// connection with `error.Timeout`.
+    read_timeout: ?std.Io.Duration = null,
+    /// See `Connection.Options.write_timeout`.
+    write_timeout: ?std.Io.Duration = null,
     /// The ACL user to authenticate as; see `password`. Null authenticates
     /// as the default user, which is what `requirepass` protects.
     username: ?[]const u8 = null,

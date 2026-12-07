@@ -21,8 +21,12 @@ pub const Options = struct {
     read_buffer_size: usize = 4096,
     write_buffer_size: usize = 4096,
     connect_timeout: std.Io.Timeout = .none,
-    read_timeout: std.Io.Timeout = .none,
-    write_timeout: std.Io.Timeout = .none,
+    /// See `Connection.Options.read_timeout`. It has to be longer than the
+    /// timeout of blocking commands such as BLPOP, or they break their
+    /// connection with `error.Timeout`.
+    read_timeout: ?std.Io.Duration = null,
+    /// See `Connection.Options.write_timeout`.
+    write_timeout: ?std.Io.Duration = null,
     username: ?[]const u8 = null,
     password: ?[]const u8 = null,
 };
@@ -48,7 +52,7 @@ pub fn init(gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Op
 
 pub fn deinit(self: *Pool) void {
     while (self.idle.popFirst()) |node| {
-        const conn: *Connection = @fieldParentPtr("node", node);
+        const conn: *Connection = @alignCast(@fieldParentPtr("node", node));
         conn.close();
         self.gpa.destroy(conn);
     }
@@ -62,7 +66,7 @@ pub fn acquire(self: *Pool) !*Connection {
         self.idle_count -= 1;
         self.mutex.unlock(self.io);
         log.debug("pool {s}:{d} reusing connection (idle: {d})", .{ self.host, self.port, self.idle_count });
-        return @fieldParentPtr("node", node);
+        return @alignCast(@fieldParentPtr("node", node));
     }
 
     self.mutex.unlock(self.io);
