@@ -386,6 +386,8 @@ fn ioTimeout(duration: ?std.Io.Duration) std.Io.Timeout {
 /// waiting or sending anything. Where that isn't supported, such as on
 /// Windows, it returns false.
 pub fn closedWhileIdle(self: *Connection) bool {
+    // TODO: Use `std.Io` instead of the raw syscall once it can peek at a
+    // socket without waiting.
     if (!can_peek) return false;
     const posix = std.posix;
     var byte: [1]u8 = undefined;
