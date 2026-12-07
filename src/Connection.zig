@@ -27,7 +27,6 @@ pub const ListEnd = protocol.ListEnd;
 pub const InsertPosition = protocol.InsertPosition;
 pub const CopyOpts = protocol.CopyOpts;
 
-node: std.SinglyLinkedList.Node = .{},
 gpa: Allocator,
 io: std.Io,
 stream: std.Io.net.Stream,

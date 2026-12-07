@@ -52,5 +52,6 @@ test {
     _ = @import("iterator.zig");
     _ = @import("borrowed.zig");
     _ = @import("stream.zig");
+    _ = @import("resource_pool.zig");
     _ = @import("testing.zig");
 }

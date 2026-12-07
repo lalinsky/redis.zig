@@ -7,7 +7,7 @@ Requires Zig 0.17.
 ## Features
 
 - Async I/O via std.Io
-- Connection pooling
+- Connection pooling with a limit, serving waiting tasks in order
 - RESP2 protocol implementation, for Redis 6.2 and later (7.0 for `expiretime`)
 - String, key, hash, list, set and sorted set commands
 - Iterators and borrowed values that read replies without allocating
@@ -310,6 +310,29 @@ arena, free the arena; otherwise use `Pipeline.freeResults`.
 Until `exec` reads the replies, the connection can't run other commands. A
 pipeline dropped with commands still queued breaks its connection, since
 part of them may already be sent.
+
+### Connection Pool
+
+`Client` keeps a pool of connections. Each command takes one, and gives it
+back when it's done; iterators, borrowed values, `query` replies and
+pipelines hold theirs until `deinit`.
+
+- At most `max_size` connections are open at once (16 by default). A
+  command that finds them all in use waits for one, up to `acquire_timeout`
+  (10 s by default), and then returns `error.PoolTimeout`. Waiting commands
+  get connections in the order they started waiting.
+- Up to `max_idle` connections are kept for reuse (all of them by default).
+  With `max_idle_time`, one idle for longer is closed instead of reused,
+  which avoids reusing connections that the server's `timeout` setting
+  closed.
+- A task that holds a connection, such as with an open iterator, and runs
+  another command needs a second one. With `max_size` in use, it waits for
+  itself until `acquire_timeout`, or forever if that is null.
+- `acquire_timeout` covers only the wait for a free connection. Opening a
+  new one is limited by `connect_timeout`.
+
+The pool itself is in `src/resource_pool.zig`, a generic pool that depends
+only on `std`.
 
 ### Errors and Retries
 
