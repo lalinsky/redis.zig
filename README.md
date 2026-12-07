@@ -80,10 +80,9 @@ cleartext.
 
 ### TLS
 
-TLS comes from [ztls](https://github.com/lalinsky/ztls), which redis.zig
-exports as `redis.tls`. It's left out of the build by default, so that
-programs that don't need it don't build AWS-LC. To include it, pass `.tls`
-to the dependency in your `build.zig`:
+TLS support isn't built by default, because it adds a C cryptography
+library to your build. To include it, pass `.tls` to the dependency in
+your `build.zig`:
 
 ```zig
 const redis = b.dependency("redis", .{
@@ -92,10 +91,6 @@ const redis = b.dependency("redis", .{
     .tls = .native,
 });
 ```
-
-`.native` is ztls's own TLS implementation. `.libssl` uses AWS-LC's
-libssl instead, for servers that need older protocol versions or cipher
-suites; see ztls's README for the differences.
 
 Then connect with the `tls` option:
 
@@ -126,12 +121,15 @@ var client = try redis.Client.init(allocator, io, "redis.example.com:6379", .{
 The trust store and the certificate have to outlive the client. The
 server's certificate is checked against the host, or against
 `server_name` if set. `insecure_skip_verify` turns the check off, for
-tests only.
+tests only. `read_timeout`, not `connect_timeout`, limits the handshake.
 
 In a build without TLS, connecting with the `tls` option fails with
 `error.TlsNotEnabled`, and `redis.tls.enabled` is false.
 
-`read_timeout`, not `connect_timeout`, limits the handshake.
+TLS comes from [ztls](https://github.com/lalinsky/ztls), exported as
+`redis.tls`. Instead of `.native`, its own TLS implementation, you can
+pick `.libssl`, for servers that need older protocol versions or cipher
+suites; see ztls's README for the differences.
 
 ### Memory
 
