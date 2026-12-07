@@ -50,7 +50,7 @@ pub const Error = error{
     ValueTooLarge,
     /// All values of the reply were read.
     EndOfReply,
-} || std.Io.Reader.Error || std.Io.Reader.DelimiterError || @import("stream.zig").Reader.Error;
+} || std.Io.Reader.Error || std.Io.Reader.DelimiterError || @import("stream.zig").Reader.Error || Connection.TlsReadError;
 
 /// The type of the next value.
 pub const Kind = enum { simple_string, err, integer, bulk_string, array };
@@ -431,7 +431,7 @@ fn fail(self: *Reply, err: Error) Error {
     self.broken = true;
     if (self.conn) |conn| {
         if (err == error.ReadFailed) {
-            if (conn.reader.err) |e| return e;
+            if (conn.readError()) |e| return e;
         }
     }
     return err;

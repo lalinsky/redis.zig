@@ -105,6 +105,9 @@ pub const Options = struct {
     /// sent with a password. The client keeps a reference to `username` and `password`,
     /// so they have to stay valid until `deinit`.
     password: ?[]const u8 = null,
+    /// Connect over TLS; see `Connection.TlsOptions`. What it points to has
+    /// to stay valid until `deinit`.
+    tls: ?Connection.TlsOptions = null,
     /// How many times a command is sent again on a new connection after its
     /// connection broke (an error while reading or writing, other than a
     /// cancelation). The command may already have run when the error
@@ -147,6 +150,7 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
             .write_timeout = options.write_timeout,
             .username = options.username,
             .password = options.password,
+            .tls = options.tls,
         },
     };
 
@@ -1039,6 +1043,28 @@ test "Client connects to an IPv6 address" {
 }
 
 const testing = @import("testing.zig");
+
+test "Client over TLS" {
+    const ztls = @import("ztls");
+    if (!ztls.enabled) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var trust = try ztls.TrustStore.init();
+    defer trust.deinit();
+    try trust.addPemFile(gpa, io, .cwd(), "testdata/tls/ca.pem");
+    var cert = try ztls.CertKeyPair.fromFilePath(gpa, io, .cwd(), "testdata/tls/client.pem", "testdata/tls/client-key.pem");
+    defer cert.deinit(gpa);
+
+    var client = try Client.init(gpa, io, "localhost:26381", .{ .tls = .{ .root_ca = &trust, .auth = &cert } });
+    defer client.deinit();
+
+    try client.set("client_tls_key", "value", .none);
+    const value = (try client.getAlloc(gpa, "client_tls_key")).?;
+    defer gpa.free(value);
+    try std.testing.expectEqualStrings("value", value);
+    _ = try client.del(&.{"client_tls_key"});
+}
 
 test "Client get/set" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});

@@ -3,6 +3,15 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const tls = b.option(Tls, "tls", "TLS: none (default), native (ztls's own engine) or libssl (ztls on AWS-LC's libssl)") orelse .none;
+
+    // With none, ztls has the same API, but connecting with TLS fails with
+    // error.TlsNotEnabled, and AWS-LC isn't fetched or built.
+    const ztls = b.dependency("ztls", .{
+        .target = target,
+        .optimize = optimize,
+        .impl = tls,
+    });
 
     // Library module
     const mod = b.addModule("redis", .{
@@ -10,6 +19,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    mod.addImport("ztls", ztls.module("ztls"));
 
     // Examples
     const examples_step = b.step("examples", "Build all examples");
@@ -43,3 +53,5 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
 }
+
+const Tls = enum { none, native, libssl };

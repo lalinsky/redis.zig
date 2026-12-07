@@ -27,5 +27,11 @@ jobs:
     - name: Run tests
       run: zig build test
 
+    - name: Run tests with TLS (native)
+      run: zig build test -Dtls=native
+
+    - name: Run tests with TLS (libssl)
+      run: zig build test -Dtls=libssl
+
     - name: Build examples
       run: zig build examples

@@ -7,6 +7,10 @@ pub const node1: u16 = 26379;
 /// default user, and "wonderland" for the user "alice".
 pub const node_auth: u16 = 26380;
 
+/// The port of the Redis server that speaks only TLS, with the certificates
+/// in testdata/tls. It requires a client certificate.
+pub const node_tls: u16 = 26381;
+
 pub fn runDockerComposeCapture(allocator: std.mem.Allocator, io: std.Io, compose_args: []const []const u8) !std.process.RunResult {
     var args: std.ArrayListUnmanaged([]const u8) = .empty;
     defer args.deinit(allocator);
@@ -28,6 +32,7 @@ pub fn runDockerCompose(allocator: std.mem.Allocator, io: std.Io, compose_args: 
 pub fn waitForServices(io: std.Io, timeout: std.Io.Duration) !void {
     try waitForNode(io, node1, timeout);
     try waitForNode(io, node_auth, timeout);
+    try waitForNode(io, node_tls, timeout);
 }
 
 pub fn waitForNode(io: std.Io, port: u16, timeout: std.Io.Duration) !void {

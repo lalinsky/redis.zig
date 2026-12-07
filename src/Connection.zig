@@ -6,6 +6,7 @@ const Reply = @import("Reply.zig");
 const iterator = @import("iterator.zig");
 const borrowed = @import("borrowed.zig");
 const stream_io = @import("stream.zig");
+const ztls = @import("ztls");
 const BorrowedString = borrowed.BorrowedString;
 const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 
@@ -30,8 +31,12 @@ pub const CopyOpts = protocol.CopyOpts;
 gpa: Allocator,
 io: std.Io,
 stream: std.Io.net.Stream,
-reader: stream_io.Reader,
-writer: stream_io.Writer,
+/// The socket's reader and writer. Without TLS, commands are written to and
+/// replies read from them. With TLS, they carry the encrypted records.
+stream_reader: stream_io.Reader,
+stream_writer: stream_io.Writer,
+/// Set on a TLS connection.
+tls: ?Tls = null,
 read_buffer: []u8,
 write_buffer: []u8,
 /// Set while a `Reply` is reading from the connection.
@@ -66,12 +71,51 @@ pub const Options = struct {
     /// reply to it, such as a wrong password or a server without one, is
     /// `error.AuthenticationFailed`.
     password: ?[]const u8 = null,
+    /// Connect over TLS. Unless redis.zig is built with TLS (`-Dtls=native`
+    /// or `-Dtls=libssl`), connecting fails with `error.TlsNotEnabled`.
+    tls: ?TlsOptions = null,
 };
 
-pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error || error{ConnectionBroken};
+pub const TlsOptions = struct {
+    /// What the server's certificate must chain to. Required unless
+    /// `insecure_skip_verify` is set. It has to stay valid while
+    /// connections are made, such as until `Client.deinit`.
+    root_ca: ?*const ztls.TrustStore = null,
+    /// A client certificate, for a server that requires one, which Redis
+    /// does by default (`tls-auth-clients yes`). It has to stay valid like
+    /// `root_ca`.
+    auth: ?*const ztls.CertKeyPair = null,
+    /// The name sent as SNI and checked against the server's certificate.
+    /// Null is the host connected to. An IP address is checked against the
+    /// certificate's IP addresses.
+    server_name: ?[]const u8 = null,
+    /// Accept any certificate, checking nothing. For tests only.
+    insecure_skip_verify: bool = false,
+};
+
+const Tls = struct {
+    conn: ztls.Connection,
+    /// Where commands are written to and replies read from, with
+    /// `read_buffer` and `write_buffer`.
+    reader: ztls.Connection.Reader,
+    writer: ztls.Connection.Writer,
+    /// The buffers of `stream_reader` and `stream_writer`, which have to fit
+    /// a whole record.
+    buffer: []u8,
+};
+
+/// What ztls's reader and writer fail with besides the socket's errors: an
+/// alert from the server, a bad record or a rejected certificate.
+pub const TlsReadError = @typeInfo(@FieldType(ztls.Connection.Reader, "err")).optional.child;
+pub const TlsWriteError = @typeInfo(@FieldType(ztls.Connection.Writer, "err")).optional.child;
+
+pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error || TlsWriteError || error{ConnectionBroken};
 
 /// Connect to a Redis server. `host` is an IP address, such as `127.0.0.1`,
 /// `::1` or `fe80::1%eth0` (IPv6 without brackets), or a host name to look up.
+///
+/// A TLS connection must not move until `close`, and its handshake needs
+/// about 64 KiB of stack.
 pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Options) !void {
     if (options.read_buffer_size < min_read_buffer_size) return error.ReadBufferTooSmall;
 
@@ -95,17 +139,82 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
     const write_buffer = try gpa.alloc(u8, options.write_buffer_size);
     errdefer gpa.free(write_buffer);
 
+    // With TLS, the socket's reader and writer get buffers that fit a whole
+    // record, and the read and write buffers go to ztls's reader and writer.
+    const tls_buffer: []u8 = if (options.tls != null) try gpa.alloc(u8, ztls.input_buffer_len + ztls.output_buffer_len) else &.{};
+    errdefer gpa.free(tls_buffer);
+    const stream_read_buffer = if (options.tls != null) tls_buffer[0..ztls.input_buffer_len] else read_buffer;
+    const stream_write_buffer = if (options.tls != null) tls_buffer[ztls.input_buffer_len..] else write_buffer;
+
     self.* = .{
         .gpa = gpa,
         .io = io,
         .stream = stream,
-        .reader = .init(stream, io, read_buffer, ioTimeout(options.read_timeout)),
-        .writer = .init(stream, io, write_buffer, ioTimeout(options.write_timeout)),
+        .stream_reader = .init(stream, io, stream_read_buffer, ioTimeout(options.read_timeout)),
+        .stream_writer = .init(stream, io, stream_write_buffer, ioTimeout(options.write_timeout)),
         .read_buffer = read_buffer,
         .write_buffer = write_buffer,
     };
 
+    if (options.tls) |tls| {
+        const conn = ztls.client(&self.stream_reader.interface, &self.stream_writer.interface, .{
+            .io = io,
+            .gpa = gpa,
+            .host = tls.server_name orelse host,
+            .root_ca = tls.root_ca,
+            .auth = tls.auth,
+            .insecure_skip_verify = tls.insecure_skip_verify,
+        }) catch |err| return switch (err) {
+            // ztls only sees the socket fail; return the socket's error.
+            error.ReadFailed => self.stream_reader.err orelse error.ReadFailed,
+            error.WriteFailed => self.stream_writer.err orelse error.WriteFailed,
+            else => |e| e,
+        };
+        self.tls = .{ .conn = conn, .reader = undefined, .writer = undefined, .buffer = tls_buffer };
+        const t = &self.tls.?;
+        t.reader = t.conn.reader(read_buffer);
+        t.writer = t.conn.writer(write_buffer);
+    }
+    errdefer if (self.tls) |*t| t.conn.deinit();
+
     if (options.password) |password| try self.auth(options.username, password);
+}
+
+/// What replies are read from: ztls's reader on a TLS connection, or the
+/// socket's.
+pub fn reader(self: *Connection) *std.Io.Reader {
+    if (self.tls) |*t| return &t.reader.interface;
+    return &self.stream_reader.interface;
+}
+
+/// What commands are written to: ztls's writer on a TLS connection, or the
+/// socket's.
+pub fn writer(self: *Connection) *std.Io.Writer {
+    if (self.tls) |*t| return &t.writer.interface;
+    return &self.stream_writer.interface;
+}
+
+/// The cause of the last failed read, which the reader reports as
+/// `error.ReadFailed` (used by `Reply`).
+pub fn readError(self: *const Connection) ?Reply.Error {
+    if (self.tls) |*t| {
+        const err = t.reader.err orelse return null;
+        // ztls only saw the socket fail.
+        if (err == error.ReadFailed) return self.stream_reader.err;
+        return err;
+    }
+    return self.stream_reader.err;
+}
+
+/// The cause of the last failed write, which the writer reports as
+/// `error.WriteFailed`.
+fn writeError(self: *const Connection) ?Error {
+    if (self.tls) |*t| {
+        const err = t.writer.err orelse return null;
+        if (err == error.WriteFailed) return self.stream_writer.err;
+        return err;
+    }
+    return self.stream_writer.err;
 }
 
 /// AUTH [username] password - Authenticate the connection. Any error reply
@@ -124,6 +233,10 @@ fn ioTimeout(duration: ?std.Io.Duration) std.Io.Timeout {
 }
 
 pub fn close(self: *Connection) void {
+    if (self.tls) |*t| {
+        t.conn.deinit();
+        self.gpa.free(t.buffer);
+    }
     self.stream.close(self.io);
     self.gpa.free(self.read_buffer);
     self.gpa.free(self.write_buffer);
@@ -152,7 +265,7 @@ pub fn query(self: *Connection, name: []const u8, args: []const []const u8) !Rep
         if (std.ascii.eqlIgnoreCase(name, command_name)) return error.UnsupportedCommand;
     }
     try self.begin();
-    protocol.writeNamedCommand(&self.writer.interface, name, args) catch |err| return self.writeFailed(err);
+    protocol.writeNamedCommand(self.writer(), name, args) catch |err| return self.writeFailed(err);
     return self.send();
 }
 
@@ -173,7 +286,7 @@ fn begin(self: *Connection) error{ConnectionBroken}!void {
 
 /// Flush the written command and return a cursor over its reply.
 fn send(self: *Connection) Error!Reply {
-    self.writer.interface.flush() catch |err| return self.writeFailed(err);
+    self.writer().flush() catch |err| return self.writeFailed(err);
     return self.openReply();
 }
 
@@ -182,7 +295,7 @@ fn send(self: *Connection) Error!Reply {
 /// broken if the reply couldn't be read to its end.
 pub fn openReply(self: *Connection) Reply {
     self.reply_open = true;
-    return .{ .reader = &self.reader.interface, .conn = self };
+    return .{ .reader = self.reader(), .conn = self };
 }
 
 /// Mark the connection broken after a failed write, which may have sent
@@ -193,7 +306,7 @@ pub fn writeFailed(self: *Connection, err: std.Io.Writer.Error) Error {
     // Queued pipeline commands won't get their replies read.
     self.pipelined = 0;
     return switch (err) {
-        error.WriteFailed => self.writer.err orelse error.WriteFailed,
+        error.WriteFailed => self.writeError() orelse error.WriteFailed,
     };
 }
 
@@ -201,7 +314,7 @@ pub fn writeFailed(self: *Connection, err: std.Io.Writer.Error) Error {
 /// rest of the reply is skipped, also after an error.
 fn command(self: *Connection, args: []const []const u8, comptime readFn: anytype, extra: anytype) !Payload(@TypeOf(readFn)) {
     try self.begin();
-    protocol.writeCommand(&self.writer.interface, args) catch |err| return self.writeFailed(err);
+    protocol.writeCommand(self.writer(), args) catch |err| return self.writeFailed(err);
     var r = try self.send();
     defer r.deinit();
     return @call(.auto, readFn, .{&r} ++ extra);
@@ -2200,4 +2313,65 @@ test "setnx, setxx and setget" {
 
     _ = try conn.del(&.{"cond_key"});
     try std.testing.expectEqual(null, try conn.setgetBuf(&buf, "cond_key", "g", .none));
+}
+
+test "TLS" {
+    if (!ztls.enabled) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var trust = try ztls.TrustStore.init();
+    defer trust.deinit();
+    try trust.addPemFile(gpa, io, .cwd(), "testdata/tls/ca.pem");
+    var cert = try ztls.CertKeyPair.fromFilePath(gpa, io, .cwd(), "testdata/tls/client.pem", "testdata/tls/client-key.pem");
+    defer cert.deinit(gpa);
+
+    // The certificate is for localhost, 127.0.0.1 and ::1.
+    inline for (.{ "localhost", "127.0.0.1", "::1" }) |host| {
+        var conn: Connection = undefined;
+        try conn.connect(gpa, io, host, testing.node_tls, .{ .tls = .{ .root_ca = &trust, .auth = &cert } });
+        defer conn.close();
+        try conn.ping();
+        // More than a record's worth, both ways, through a small buffer.
+        const big: [40000]u8 = @splat('x');
+        try conn.set("tls_key", &big, .none);
+        const value = (try conn.getAlloc(gpa, "tls_key")).?;
+        defer gpa.free(value);
+        try std.testing.expectEqualSlices(u8, &big, value);
+        _ = try conn.del(&.{"tls_key"});
+    }
+
+    var conn: Connection = undefined;
+
+    // A certificate from a CA that isn't trusted.
+    var empty = try ztls.TrustStore.init();
+    defer empty.deinit();
+    try std.testing.expectError(error.CertificateIssuerNotFound, conn.connect(gpa, io, "localhost", testing.node_tls, .{
+        .tls = .{ .root_ca = &empty, .auth = &cert },
+    }));
+
+    // A certificate for another name.
+    try std.testing.expectError(error.CertificateHostMismatch, conn.connect(gpa, io, "localhost", testing.node_tls, .{
+        .tls = .{ .root_ca = &trust, .auth = &cert, .server_name = "example.com" },
+    }));
+
+    // The server requires a client certificate. TLS 1.3 finishes the
+    // handshake first, so the first command fails.
+    if (conn.connect(gpa, io, "localhost", testing.node_tls, .{ .tls = .{ .root_ca = &trust } })) {
+        defer conn.close();
+        try std.testing.expectError(error.TlsAlertCertificateRequired, conn.ping());
+    } else |err| return err;
+
+    // A plaintext connection to the TLS port.
+    try conn.connect(gpa, io, "localhost", testing.node_tls, .{ .read_timeout = .fromSeconds(5) });
+    defer conn.close();
+    try std.testing.expect(std.meta.isError(conn.ping()));
+}
+
+test "TLS without -Dtls" {
+    if (ztls.enabled) return error.SkipZigTest;
+    var conn: Connection = undefined;
+    try std.testing.expectError(error.TlsNotEnabled, conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node_tls, .{
+        .tls = .{ .insecure_skip_verify = true },
+    }));
 }

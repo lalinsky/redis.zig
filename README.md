@@ -8,6 +8,7 @@ Requires Zig 0.17.
 
 - Async I/O via std.Io
 - Connection pooling with a limit, serving waiting tasks in order
+- TLS, with [ztls](https://github.com/lalinsky/ztls)
 - RESP2 protocol implementation, for Redis 6.2 and later (7.0 for `expiretime`)
 - String, key, hash, list, set and sorted set commands
 - Iterators and borrowed values that read replies without allocating
@@ -76,6 +77,33 @@ A rejected password or username returns `error.AuthenticationFailed`, which
 isn't retried. The client keeps references to `username` and `password`, so
 they have to stay valid until `deinit`. Without TLS, the password is sent in
 cleartext.
+
+### TLS
+
+TLS is off by default, so that programs that don't need it don't build
+AWS-LC. Build with `-Dtls=native`, or pass `.tls = .native` to the
+dependency. `.libssl` uses ztls's other engine, AWS-LC's libssl, which
+also speaks TLS 1.0 and 1.1 and older cipher suites. Then connect with the
+`tls` option:
+
+```zig
+var trust = try redis.tls.TrustStore.init();
+defer trust.deinit();
+try trust.addSystemBundle(allocator, io); // or addPemFile(...)
+
+var client = try redis.Client.init(allocator, io, "redis.example.com:6380", .{
+    .tls = .{ .root_ca = &trust },
+});
+defer client.deinit();
+```
+
+Redis requires a client certificate by default (`tls-auth-clients yes`).
+Load one with `redis.tls.CertKeyPair.fromFilePath` and pass it as
+`.auth`. The trust store and the certificate have to outlive the client.
+
+Without TLS in the build, connecting with the `tls` option fails with
+`error.TlsNotEnabled`; `redis.tls.enabled` tells which it is. The TLS
+handshake needs about 64 KiB of stack.
 
 ### Memory
 
@@ -367,6 +395,7 @@ In your `build.zig`:
 const redis = b.dependency("redis", .{
     .target = target,
     .optimize = optimize,
+    .tls = .native, // optional, see TLS above
 });
 exe.root_module.addImport("redis", redis.module("redis"));
 ```
@@ -377,6 +406,8 @@ Run tests:
 
 ```bash
 zig build test
+zig build test -Dtls=native
+zig build test -Dtls=libssl
 ```
 
 Run example:
