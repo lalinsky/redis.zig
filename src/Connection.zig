@@ -382,29 +382,28 @@ fn ioTimeout(duration: ?std.Io.Duration) std.Io.Timeout {
 }
 
 /// Whether the server may have closed the connection, or sent something
-/// that wasn't asked for, while it was idle. It peeks at the socket, without
-/// waiting or sending anything. Where that isn't supported, such as on
-/// Windows, it returns false.
+/// that wasn't asked for, while it was idle. It polls the socket, without
+/// waiting, reading or sending anything. Where that isn't supported, such as
+/// on Windows, it returns false.
 pub fn closedWhileIdle(self: *Connection) bool {
-    // TODO: Use `std.Io` instead of the raw syscall once it can peek at a
-    // socket without waiting.
-    if (!can_peek) return false;
+    // TODO: Use `std.Io` instead of the raw syscall once it can poll a socket
+    // without waiting.
+    if (!can_poll) return false;
     const posix = std.posix;
-    var byte: [1]u8 = undefined;
+    var fds = [1]posix.pollfd{.{ .fd = self.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
     while (true) {
-        const rc = posix.system.recvfrom(self.stream.socket.handle, &byte, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT, null, null);
-        return switch (posix.errno(rc)) {
-            // Nothing to read, so nothing happened.
-            .AGAIN => false,
+        const rc = posix.system.poll(&fds, fds.len, 0);
+        switch (posix.errno(rc)) {
+            // Readable means the end of the stream, or bytes nobody asked
+            // for. A reset reports an error or a hangup.
+            .SUCCESS => return rc != 0,
             .INTR => continue,
-            // Either 0 bytes, the end of the stream, or bytes nobody asked
-            // for. Or an error, such as a reset.
-            else => true,
-        };
+            else => return true,
+        }
     }
 }
 
-const can_peek = switch (builtin.os.tag) {
+const can_poll = switch (builtin.os.tag) {
     .linux, .illumos => true,
     else => builtin.os.tag.isBSD(),
 };
