@@ -47,7 +47,7 @@ pub const Options = struct {
     /// forever. A read that runs out of time breaks the connection with
     /// `error.Timeout`. It has to be longer than the timeout of blocking
     /// commands such as BLPOP. Timeouts need an `Io` that runs network
-    /// operations in a batch, such as `Io.Threaded`.
+    /// operations in a batch, such as `Io.Threaded` or zio.
     read_timeout: ?std.Io.Duration = null,
     /// The longest each write to the server may wait, or null to wait
     /// forever. A write that runs out of time breaks the connection with

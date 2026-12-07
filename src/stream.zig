@@ -6,10 +6,9 @@
 //! https://codeberg.org/ziglang/zig/issues/32166.
 //!
 //! Without a timeout, they work like the standard ones. With one, the `Io`
-//! has to run network reads and writes in a batch: `Io.Threaded` does, but
-//! `Io.Uring` panics as of Zig 0.17.1. `operateTimeout` also doesn't cancel
-//! an operation that timed out, which is safe only because `Io.Threaded`
-//! doesn't start it until the socket is ready.
+//! has to run network reads and writes in a batch, and cancel one that
+//! timed out. `Io.Threaded` and zio (https://github.com/lalinsky/zio) do.
+//! `Io.Uring` panics as of Zig 0.17.1.
 
 const std = @import("std");
 const Io = std.Io;
