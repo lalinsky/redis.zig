@@ -71,13 +71,23 @@ pub const Options = struct {
 
 pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error || error{ConnectionBroken};
 
+/// Connect to a Redis server. `host` is an IP address, such as `127.0.0.1`,
+/// `::1` or `fe80::1%eth0` (IPv6 without brackets), or a host name to look up.
 pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Options) !void {
     if (options.read_buffer_size < min_read_buffer_size) return error.ReadBufferTooSmall;
 
-    const stream = try (try std.Io.net.HostName.init(host)).connect(io, port, .{
+    const connect_options: std.Io.net.IpAddress.ConnectOptions = .{
         .mode = .stream,
         .timeout = options.connect_timeout,
-    });
+    };
+    const stream = if (std.Io.net.IpAddress.resolve(io, host, port)) |address|
+        try address.connect(io, connect_options)
+    else |err| switch (err) {
+        // Not an IP address, so a host name.
+        error.ParseFailed => try (try std.Io.net.HostName.init(host)).connect(io, port, connect_options),
+        // An IPv6 address whose interface, as in `fe80::1%eth0`, can't be used.
+        else => |e| return e,
+    };
     errdefer stream.close(io);
 
     const read_buffer = try gpa.alloc(u8, options.read_buffer_size);
@@ -1179,6 +1189,19 @@ pub fn dbsize(self: *Connection) !i64 {
 // --- Tests ---
 
 const testing = @import("testing.zig");
+
+test "connect to an IPv6 address" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{ "::1", "::1%lo" }) |host| {
+        var conn: Connection = undefined;
+        try conn.connect(gpa, io, host, testing.node1, .{});
+        defer conn.close();
+        try conn.ping();
+    }
+    var conn: Connection = undefined;
+    try std.testing.expectError(error.InterfaceNotFound, conn.connect(gpa, io, "::1%nosuchinterface", testing.node1, .{}));
+}
 
 test "simple get/set" {
     var conn: Connection = undefined;

@@ -4,6 +4,21 @@ const Connection = @import("Connection.zig");
 
 const log = std.log.scoped(.redis);
 
+/// A host and a port, formatted as `host:port`, with an IPv6 address in
+/// brackets.
+pub const Server = struct {
+    host: []const u8,
+    port: u16,
+
+    pub fn format(self: Server, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.mem.indexOfScalar(u8, self.host, ':') != null) {
+            try writer.print("[{s}]:{d}", .{ self.host, self.port });
+        } else {
+            try writer.print("{s}:{d}", .{ self.host, self.port });
+        }
+    }
+};
+
 const Pool = @This();
 
 gpa: Allocator,
@@ -50,6 +65,10 @@ pub fn init(gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Op
     };
 }
 
+fn address(self: *const Pool) Server {
+    return .{ .host = self.host, .port = self.port };
+}
+
 pub fn deinit(self: *Pool) void {
     while (self.idle.popFirst()) |node| {
         const conn: *Connection = @alignCast(@fieldParentPtr("node", node));
@@ -65,14 +84,14 @@ pub fn acquire(self: *Pool) !*Connection {
     if (self.idle.popFirst()) |node| {
         self.idle_count -= 1;
         self.mutex.unlock(self.io);
-        log.debug("pool {s}:{d} reusing connection (idle: {d})", .{ self.host, self.port, self.idle_count });
+        log.debug("pool {f} reusing connection (idle: {d})", .{ self.address(), self.idle_count });
         return @alignCast(@fieldParentPtr("node", node));
     }
 
     self.mutex.unlock(self.io);
 
     // Create a new connection (outside of lock)
-    log.debug("pool {s}:{d} creating new connection", .{ self.host, self.port });
+    log.debug("pool {f} creating new connection", .{self.address()});
     const conn = try self.gpa.create(Connection);
     errdefer self.gpa.destroy(conn);
 
@@ -89,7 +108,7 @@ pub fn isEmpty(self: *Pool) bool {
 pub fn release(self: *Pool, conn: *Connection, ok: bool) void {
     // If error occurred, close the connection
     if (!ok) {
-        log.debug("pool {s}:{d} closing connection (error)", .{ self.host, self.port });
+        log.debug("pool {f} closing connection (error)", .{self.address()});
         conn.close();
         self.gpa.destroy(conn);
         return;
@@ -100,7 +119,7 @@ pub fn release(self: *Pool, conn: *Connection, ok: bool) void {
     // If pool is full, close the connection
     if (self.idle_count >= self.max_idle) {
         self.mutex.unlock(self.io);
-        log.debug("pool {s}:{d} closing connection (pool full)", .{ self.host, self.port });
+        log.debug("pool {f} closing connection (pool full)", .{self.address()});
         conn.close();
         self.gpa.destroy(conn);
         return;
@@ -109,6 +128,12 @@ pub fn release(self: *Pool, conn: *Connection, ok: bool) void {
     // Return to pool
     self.idle.prepend(&conn.node);
     self.idle_count += 1;
-    log.debug("pool {s}:{d} released connection (idle: {d})", .{ self.host, self.port, self.idle_count });
+    log.debug("pool {f} released connection (idle: {d})", .{ self.address(), self.idle_count });
     self.mutex.unlock(self.io);
+}
+
+test "Server format" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("localhost:6379", try std.fmt.bufPrint(&buf, "{f}", .{Server{ .host = "localhost", .port = 6379 }}));
+    try std.testing.expectEqualStrings("[::1]:6379", try std.fmt.bufPrint(&buf, "{f}", .{Server{ .host = "::1", .port = 6379 }}));
 }
