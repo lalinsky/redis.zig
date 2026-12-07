@@ -19,26 +19,13 @@ const Allocator = std.mem.Allocator;
 
 const BORDER: [80]u8 = @splat('=');
 
-// `std.testing.allocator_instance` is a `DebugAllocator` in Zig 0.16 and a
-// `SafeAllocator` in 0.17.
-const testing_allocator_is_safe = @hasDecl(std.heap, "SafeAllocator") and
-    @TypeOf(std.testing.allocator_instance) == std.heap.SafeAllocator;
-
 fn initTestingAllocator(backing: Allocator) void {
-    if (testing_allocator_is_safe) {
-        std.testing.allocator_instance = .init(backing, .{});
-    } else {
-        std.testing.allocator_instance = .{ .backing_allocator = backing };
-    }
+    std.testing.allocator_instance = .init(backing, .{});
 }
 
 /// Whether the test leaked.
 fn deinitTestingAllocator() bool {
-    if (testing_allocator_is_safe) {
-        return std.testing.allocator_instance.deinit() != 0;
-    } else {
-        return std.testing.allocator_instance.deinit() == .leak;
-    }
+    return std.testing.allocator_instance.deinit() != 0;
 }
 
 // Log capture for suppressing logs in passing tests.
