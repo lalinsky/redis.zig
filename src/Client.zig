@@ -12,6 +12,8 @@ const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 
 const log = std.log.scoped(.redis);
 
+const tls = @import("ztls");
+
 const Client = @This();
 
 /// The pool of connections a client runs its commands on.
@@ -286,12 +288,14 @@ fn address(self: *const Client) Server {
 /// wait. A canceled task is never retried: `error.Canceled` is reported only
 /// once, so retrying would lose the cancelation. Neither is a rejected
 /// password, which would only be rejected again, nor a timeout waiting for
-/// a connection from the pool, which would only wait again.
+/// a connection from the pool, which would only wait again, nor a TLS error,
+/// such as a rejected certificate or an alert from the server.
 fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.Io.Cancelable!bool {
     switch (err) {
-        error.Canceled, error.AuthenticationFailed, error.PoolTimeout => return false,
+        error.Canceled, error.AuthenticationFailed, error.PoolTimeout, error.TlsNotEnabled => return false,
         else => {},
     }
+    if (isTlsError(err)) return false;
     if (attempts.* >= self.retry_attempts) return false;
     attempts.* += 1;
     log.debug("{f} {s} failed: {}, retry {d}/{d}", .{
@@ -994,6 +998,18 @@ pub fn dbsize(self: *Client) !i64 {
     return self.withConnection(Connection.dbsize, .{});
 }
 
+/// Whether `err` is one of ztls's own errors, rather than the socket's, which
+/// a new connection would most likely get again.
+fn isTlsError(err: anyerror) bool {
+    inline for (@typeInfo(tls.Error).error_set.error_names.?) |name| {
+        const transport = comptime for ([_][]const u8{ "ReadFailed", "WriteFailed", "EndOfStream", "OutOfMemory", "Canceled" }) |t| {
+            if (std.mem.eql(u8, name, t)) break true;
+        } else false;
+        if (!transport and err == @field(anyerror, name)) return true;
+    }
+    return false;
+}
+
 // --- Tests ---
 
 test "Server format" {
@@ -1428,6 +1444,9 @@ test "a canceled operation, a rejected password or a pool timeout isn't retried"
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.AuthenticationFailed));
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.PoolTimeout));
+    try std.testing.expect(!try client.retry(&attempts, "acquire", error.TlsNotEnabled));
+    try std.testing.expect(!try client.retry(&attempts, "acquire", error.CertificateIssuerNotFound));
+    try std.testing.expect(!try client.retry(&attempts, "operation", error.TlsAlertCertificateRequired));
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(try client.retry(&attempts, "operation", error.ConnectionResetByPeer));
     try std.testing.expectEqual(1, attempts);

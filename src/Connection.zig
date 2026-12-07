@@ -91,6 +91,8 @@ pub const TlsOptions = struct {
     server_name: ?[]const u8 = null,
     /// Accept any certificate, checking nothing. For tests only.
     insecure_skip_verify: bool = false,
+    // `connect_timeout` doesn't cover the handshake; `read_timeout` and
+    // `write_timeout` bound each read and write in it.
 };
 
 const Tls = struct {
@@ -115,7 +117,9 @@ pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error |
 /// `::1` or `fe80::1%eth0` (IPv6 without brackets), or a host name to look up.
 ///
 /// A TLS connection must not move until `close`, and its handshake needs
-/// about 64 KiB of stack.
+/// about 64 KiB of stack. `connect_timeout` doesn't cover the handshake:
+/// without `read_timeout`, a server that never answers it, such as one that
+/// doesn't speak TLS, makes `connect` wait forever.
 pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Options) !void {
     if (options.read_buffer_size < min_read_buffer_size) return error.ReadBufferTooSmall;
 
