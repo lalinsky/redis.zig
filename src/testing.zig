@@ -100,8 +100,8 @@ pub const FakeServer = struct {
     };
 
     /// Accept a connection and answer each command it sends with the next
-    /// of `replies`, as raw bytes, then do what `after` says. Each read is
-    /// taken as one command. An empty reply answers nothing.
+    /// of `replies`, as raw bytes, then do what `after` says. An empty reply
+    /// answers nothing.
     pub fn serve(self: *FakeServer, io: std.Io, replies: []const []const u8, after: After) !void {
         const stream = try self.server.accept(io);
         defer stream.close(io);
@@ -109,13 +109,26 @@ pub const FakeServer = struct {
         var reader = stream.reader(io, &read_buffer);
         var writer = stream.writer(io, &.{});
         for (replies) |reply| {
-            _ = try reader.interface.peekGreedy(1);
-            reader.interface.tossBuffered();
+            try readCommand(&reader.interface);
             try writer.interface.writeAll(reply);
         }
         switch (after) {
             .hold => _ = reader.interface.discardRemaining() catch {},
             .close => {},
         }
+    }
+
+    /// Read one command, an array of bulk strings.
+    fn readCommand(reader: *std.Io.Reader) !void {
+        const count = try parseHeader(try reader.takeDelimiterInclusive('\n'), '*');
+        for (0..count) |_| {
+            const len = try parseHeader(try reader.takeDelimiterInclusive('\n'), '$');
+            try reader.discardAll(len + 2);
+        }
+    }
+
+    fn parseHeader(line: []const u8, prefix: u8) !usize {
+        if (line.len < 3 or line[0] != prefix) return error.ProtocolError;
+        return std.fmt.parseInt(usize, line[1 .. line.len - 2], 10);
     }
 };

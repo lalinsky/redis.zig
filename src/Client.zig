@@ -121,12 +121,13 @@ pub const Options = struct {
     /// - The connection broke while the command was being written, or while
     ///   waiting for its reply. The server may have run the command before
     ///   the connection broke, so a retry can apply it twice, such as an
-    ///   INCR or an LPUSH. Set this to 0 if that is not acceptable. A
-    ///   pooled connection that the server closed while it was idle is
-    ///   replaced without counting, unless this is 0.
+    ///   INCR or an LPUSH. Set this to 0 if that is not acceptable. When a
+    ///   pooled connection turns out to be closed by the server, the other
+    ///   idle ones are closed too, so the retry opens a new one.
     /// - The reply is an error that says the server can't run commands for
     ///   a while, such as LOADING, READONLY after a failover, or too many
-    ///   clients.
+    ///   clients. Not for scripts (EVAL, FCALL), which can return any error
+    ///   after writing.
     ///
     /// Once the reply starts to arrive, the command has run, so a broken
     /// connection isn't retried then. Neither is a canceled task, a rejected
@@ -277,10 +278,6 @@ pub fn query(self: *Client, comptime name: []const u8, args: []const []const u8)
 /// the pool in its `deinit`.
 fn run(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
     var attempts: usize = 0;
-    // Idle connections that the server closed fail before the command
-    // reaches it. They are retried without counting, as many times as
-    // there can be idle connections.
-    var stale: usize = 0;
     while (true) {
         const conn = try self.acquire(&attempts);
         const used = conn.used;
@@ -295,11 +292,10 @@ fn run(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
             const blocking = conn.blocking;
             self.pool.discard(conn);
             if (!self.canResend(phase, blocking, err)) return err;
-            if (used and self.retry_attempts > 0 and isClosed(err) and stale < self.pool.max_size) {
-                log.debug("{f} idle connection failed: {}", .{ self.address(), err });
-                stale += 1;
-                continue;
-            }
+            // A connection that was idle in the pool found closed. The
+            // server likely closed the other idle ones too, such as after a
+            // restart, so the retry opens a new one.
+            if (used and isClosed(err)) self.pool.closeIdle();
             if (try self.retry(&attempts, "command", err)) continue;
             return err;
         };
@@ -1139,10 +1135,8 @@ test "Client over TLS" {
 test "Client replaces a TLS connection the server closed while idle" {
     if (!tls.enabled) return error.SkipZigTest;
     const io = std.testing.io;
-    // A counted retry would wait for the backoff.
     var client = try Client.init(std.testing.allocator, io, "localhost:26381", .{
         .retry_attempts = 1,
-        .min_retry_backoff = .fromSeconds(10),
         .tls = .{
             .ca = .{ .file = "testdata/tls/ca.pem" },
             .client_cert = .{ .cert_file = "testdata/tls/client.pem", .key_file = "testdata/tls/client-key.pem" },
@@ -1150,19 +1144,18 @@ test "Client replaces a TLS connection the server closed while idle" {
     });
     defer client.deinit();
 
-    {
-        var reply = try client.query("CONFIG", &.{ "SET", "timeout", "1" });
-        reply.deinit();
-    }
-    defer if (client.query("CONFIG", &.{ "SET", "timeout", "0" })) |reply| {
-        var r = reply;
-        r.deinit();
-    } else |_| {};
+    const S = struct {
+        fn setTimeout(c: *Client, seconds: []const u8) !void {
+            var reply = try c.query("CONFIG", &.{ "SET", "timeout", seconds });
+            defer reply.deinit();
+            try std.testing.expectEqualStrings("OK", (try reply.readString()).?);
+        }
+    };
+    try S.setTimeout(&client, "1");
+    defer S.setTimeout(&client, "0") catch |err| std.debug.panic("resetting the timeout failed: {}", .{err});
     try client.ping();
     try io.sleep(.fromMilliseconds(2500), .awake);
-    const start = std.Io.Clock.awake.now(io);
     try client.ping();
-    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
 }
 
 test "Client get/set" {
@@ -1622,7 +1615,7 @@ test "temporary error replies are retried" {
     try std.testing.expectError(error.RedisError, client.ping());
 }
 
-test "an idle connection the server closed is replaced without counting a retry" {
+test "an idle connection the server closed is replaced" {
     const io = std.testing.io;
     var server: testing.FakeServer = try .init(io);
     defer server.deinit(io);
@@ -1636,14 +1629,11 @@ test "an idle connection the server closed is replaced without counting a retry"
     defer serving.cancel(io) catch {};
 
     var buf: [32]u8 = undefined;
-    // A counted retry would wait for the backoff.
-    var client = try initFake(&server, &buf, .{ .retry_attempts = 1, .min_retry_backoff = .fromSeconds(10) });
+    var client = try initFake(&server, &buf, .{ .retry_attempts = 1 });
     defer client.deinit();
     try client.ping();
     try io.sleep(.fromMilliseconds(50), .awake);
-    const start = std.Io.Clock.awake.now(io);
     try client.ping();
-    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
 }
 
 test "a long error line breaks the connection without a retry" {
@@ -1660,6 +1650,23 @@ test "a long error line breaks the connection without a retry" {
     defer client.deinit();
     try client.ping();
     try std.testing.expectError(error.StreamTooLong, client.ping());
+}
+
+test "an error reply to a script isn't retried" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    // A script can write and then fail with any error. A retry would wait
+    // for a reply that never comes.
+    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{"-TRYAGAIN from the script\r\n"}, .hold });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{});
+    defer client.deinit();
+    var reply = try client.query("EVAL", &.{ "return redis.error_reply('TRYAGAIN')", "0" });
+    defer reply.deinit();
+    try std.testing.expectError(error.RedisError, reply.readInteger());
 }
 
 test "too many clients while connecting is retried" {

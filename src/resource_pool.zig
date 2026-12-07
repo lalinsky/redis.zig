@@ -266,6 +266,24 @@ pub fn ResourcePool(comptime T: type, comptime Context: type) type {
             self.dropSlot();
         }
 
+        /// Close all idle resources, such as when one of them turned out to
+        /// be closed on the other end, which likely happened to the others
+        /// too.
+        pub fn closeIdle(self: *Self) void {
+            const io = self.io;
+            while (true) {
+                self.mutex.lockUncancelable(io);
+                if (self.idle_len == 0) {
+                    self.mutex.unlock(io);
+                    return;
+                }
+                self.idle_len -= 1;
+                const item = self.idle[self.idle_len].item;
+                self.mutex.unlock(io);
+                self.discard(item);
+            }
+        }
+
         pub fn stats(self: *Self) Stats {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -418,6 +436,23 @@ fn waitForWaiters(pool: anytype, n: usize) !void {
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     }
     return error.TestTimeout;
+}
+
+test "closeIdle closes the idle resources and leaves the ones in use" {
+    var ctx: TestContext = .{ .gpa = testing.allocator };
+    var pool = try testPool(&ctx, .{ .max_size = 4 });
+    defer pool.deinit();
+
+    const a = try pool.acquire();
+    const b = try pool.acquire();
+    const c = try pool.acquire();
+    pool.release(a);
+    pool.release(b);
+    pool.closeIdle();
+    try testing.expectEqual(Stats{ .open = 1, .idle = 0, .waiting = 0 }, pool.stats());
+    try testing.expectEqual(2, ctx.closed.load(.monotonic));
+    pool.release(c);
+    try testing.expectEqual(Stats{ .open = 1, .idle = 1, .waiting = 0 }, pool.stats());
 }
 
 test "reuses the newest idle resource and keeps at most max_idle" {

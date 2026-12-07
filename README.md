@@ -426,12 +426,13 @@ connect again.
 default), when:
 
 - connecting fails;
-- the connection breaks before the reply starts to arrive. A pooled
-  connection that the server closed while it was idle is replaced without
-  counting as a retry;
+- the connection breaks before the reply starts to arrive. If it was a
+  pooled connection that the server closed, the other idle ones are closed
+  too, so the retry opens a new one;
 - the reply is an error that says the server can't run commands for now:
   LOADING, READONLY after a failover, TRYAGAIN, MASTERDOWN, CLUSTERDOWN,
-  NOREPLICAS, or too many clients.
+  NOREPLICAS, or too many clients. Not for scripts (EVAL, FCALL), which can
+  return any error after writing.
 
 The first retry waits up to 10 ms, and each next one up to twice as long,
 at most 1 s (`min_retry_backoff`, `max_retry_backoff`). A broken connection isn't
@@ -446,8 +447,7 @@ reply arrived, the server may have run it, and a retry runs it again. An
 INCR or an LPUSH then applies twice, and other commands report what the
 second run found: SETNX that the key wasn't set, DEL 0, RENAME that the key
 doesn't exist, and a pop loses the element the first run removed. Set
-`retry_attempts = 0` where that matters; it turns off all retries,
-including the replacement of idle connections.
+`retry_attempts = 0` where that matters; it turns off all retries.
 
 ### Server Commands
 

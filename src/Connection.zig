@@ -415,7 +415,19 @@ pub fn query(self: *Connection, name: []const u8, args: []const []const u8) !Rep
     // Their timeout is somewhere in the arguments, so wait as long as it
     // takes.
     const wait: ?std.Io.Timeout = if (isBlocking(name, args)) .none else null;
-    return self.sendWaiting(protocol.writeNamedCommand, .{ name, args }, wait);
+    const reply = try self.sendWaiting(protocol.writeNamedCommand, .{ name, args }, wait);
+    // A script can return any error, also after it wrote something, so its
+    // error says nothing about sending it again.
+    if (isScript(name)) self.error_reply = .none;
+    return reply;
+}
+
+fn isScript(name: []const u8) bool {
+    const scripts = [_][]const u8{ "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO" };
+    for (scripts) |script| {
+        if (std.ascii.eqlIgnoreCase(name, script)) return true;
+    }
+    return false;
 }
 
 /// Whether a command can wait on the server for longer than
@@ -428,10 +440,16 @@ fn isBlocking(name: []const u8, args: []const []const u8) bool {
     for (blocking_commands) |command_name| {
         if (std.ascii.eqlIgnoreCase(name, command_name)) return true;
     }
-    // XREAD and XREADGROUP block only with the BLOCK option.
+    // XREAD and XREADGROUP block only with the BLOCK option, which comes
+    // before STREAMS. The options' values, such as a group named BLOCK,
+    // are skipped.
     if (std.ascii.eqlIgnoreCase(name, "XREAD") or std.ascii.eqlIgnoreCase(name, "XREADGROUP")) {
-        for (args) |arg| {
-            if (std.ascii.eqlIgnoreCase(arg, "BLOCK")) return true;
+        var i: usize = 0;
+        while (i < args.len) {
+            const option = args[i];
+            if (std.ascii.eqlIgnoreCase(option, "BLOCK")) return true;
+            if (std.ascii.eqlIgnoreCase(option, "STREAMS")) return false;
+            i += if (std.ascii.eqlIgnoreCase(option, "GROUP")) 3 else if (std.ascii.eqlIgnoreCase(option, "COUNT")) 2 else 1;
         }
     }
     return false;
@@ -481,7 +499,11 @@ fn sendWaiting(self: *Connection, comptime writeFn: anytype, write_args: anytype
     errdefer reply.deinit();
     if (wait) |t| self.stream_reader.timeout = t;
     defer self.stream_reader.timeout = self.read_timeout;
-    _ = try reply.peekKind();
+    _ = reply.peekKind() catch |err| {
+        // A byte that doesn't start a value still means the reply started.
+        if (err == error.ProtocolError) self.phase = .reading;
+        return err;
+    };
     self.phase = .reading;
     self.used = true;
     const message = try reply.peekError();
@@ -1533,6 +1555,9 @@ test "isBlocking" {
     try std.testing.expect(isBlocking("blpop", &.{ "k", "0" }));
     try std.testing.expect(isBlocking("XREAD", &.{ "BLOCK", "0", "STREAMS", "s", "$" }));
     try std.testing.expect(!isBlocking("XREAD", &.{ "STREAMS", "s", "0" }));
+    try std.testing.expect(!isBlocking("XREAD", &.{ "COUNT", "1", "STREAMS", "BLOCK", "0" }));
+    try std.testing.expect(isBlocking("XREADGROUP", &.{ "GROUP", "g", "c", "COUNT", "1", "BLOCK", "0", "STREAMS", "s", ">" }));
+    try std.testing.expect(!isBlocking("XREADGROUP", &.{ "GROUP", "BLOCK", "BLOCK", "STREAMS", "s", ">" }));
     try std.testing.expect(!isBlocking("GET", &.{"k"}));
 }
 
