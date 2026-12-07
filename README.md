@@ -431,8 +431,7 @@ default), when:
   too, so the retry opens a new one;
 - the reply is an error that says the server can't run commands for now:
   LOADING, READONLY after a failover, TRYAGAIN, MASTERDOWN, CLUSTERDOWN,
-  NOREPLICAS, or too many clients. Not for scripts (EVAL, FCALL), which can
-  return any error after writing.
+  NOREPLICAS, or too many clients.
 
 The first retry waits up to 10 ms, and each next one up to twice as long,
 at most 1 s (`min_retry_backoff`, `max_retry_backoff`). A broken connection isn't

@@ -126,8 +126,7 @@ pub const Options = struct {
     ///   idle ones are closed too, so the retry opens a new one.
     /// - The reply is an error that says the server can't run commands for
     ///   a while, such as LOADING, READONLY after a failover, or too many
-    ///   clients. Not for scripts (EVAL, FCALL), which can return any error
-    ///   after writing.
+    ///   clients.
     ///
     /// Once the reply starts to arrive, the command has run, so a broken
     /// connection isn't retried then. Neither is a canceled task, a rejected
@@ -1650,23 +1649,6 @@ test "a long error line breaks the connection without a retry" {
     defer client.deinit();
     try client.ping();
     try std.testing.expectError(error.StreamTooLong, client.ping());
-}
-
-test "an error reply to a script isn't retried" {
-    const io = std.testing.io;
-    var server: testing.FakeServer = try .init(io);
-    defer server.deinit(io);
-    // A script can write and then fail with any error. A retry would wait
-    // for a reply that never comes.
-    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{"-TRYAGAIN from the script\r\n"}, .hold });
-    defer serving.cancel(io) catch {};
-
-    var buf: [32]u8 = undefined;
-    var client = try initFake(&server, &buf, .{});
-    defer client.deinit();
-    var reply = try client.query("EVAL", &.{ "return redis.error_reply('TRYAGAIN')", "0" });
-    defer reply.deinit();
-    try std.testing.expectError(error.RedisError, reply.readInteger());
 }
 
 test "too many clients while connecting is retried" {

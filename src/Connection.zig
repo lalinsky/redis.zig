@@ -415,19 +415,7 @@ pub fn query(self: *Connection, name: []const u8, args: []const []const u8) !Rep
     // Their timeout is somewhere in the arguments, so wait as long as it
     // takes.
     const wait: ?std.Io.Timeout = if (isBlocking(name, args)) .none else null;
-    const reply = try self.sendWaiting(protocol.writeNamedCommand, .{ name, args }, wait);
-    // A script can return any error, also after it wrote something, so its
-    // error says nothing about sending it again.
-    if (isScript(name)) self.error_reply = .none;
-    return reply;
-}
-
-fn isScript(name: []const u8) bool {
-    const scripts = [_][]const u8{ "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO" };
-    for (scripts) |script| {
-        if (std.ascii.eqlIgnoreCase(name, script)) return true;
-    }
-    return false;
+    return self.sendWaiting(protocol.writeNamedCommand, .{ name, args }, wait);
 }
 
 /// Whether a command can wait on the server for longer than
