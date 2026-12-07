@@ -47,6 +47,17 @@ broken: bool = false,
 /// How far the last command got. After an error that broke the connection,
 /// it tells whether the server may have run the command.
 phase: Phase = .writing,
+/// Whether the last command was a blocking one, such as BLPOP, which waits
+/// for its reply longer than `read_timeout`.
+blocking: bool = false,
+/// What an error reply to the last command says about sending it again.
+error_reply: ErrorReply = .none,
+/// Set once a command got a reply, not counting AUTH while connecting. A
+/// connection that was used and then sat idle may have been closed by the
+/// server in the meantime.
+used: bool = false,
+/// How long a read waits for the server, from `Options.read_timeout`.
+read_timeout: std.Io.Timeout,
 
 pub const Phase = enum {
     /// The command is being written. The server hasn't received all of it,
@@ -59,28 +70,47 @@ pub const Phase = enum {
     reading,
 };
 
+pub const ErrorReply = enum {
+    /// No error reply, or one that sending the command again would only
+    /// repeat.
+    none,
+    /// The server can't run the command for a while, such as LOADING while
+    /// it loads its data, or TRYAGAIN. It didn't run it, so it can be sent
+    /// again later.
+    temporary,
+    /// The server can't run the command on this connection, but a new one
+    /// may: it became a replica after a failover (READONLY), or it has too
+    /// many clients and closes the connection.
+    reconnect,
+};
+
 pub const Options = struct {
     /// At least `min_read_buffer_size`, or `connect` returns
     /// `error.ReadBufferTooSmall`.
     read_buffer_size: usize = 4096,
     write_buffer_size: usize = 4096,
-    connect_timeout: std.Io.Timeout = .none,
+    /// How long opening the connection may take, or null to wait as long as
+    /// it takes. It fails with `error.Timeout`. `Io.Threaded` doesn't
+    /// support it yet, and panics.
+    connect_timeout: ?std.Io.Duration = null,
     /// The longest each read from the server may wait, or null to wait
     /// forever. A read that runs out of time breaks the connection with
-    /// `error.Timeout`. It has to be longer than the timeout of blocking
-    /// commands such as BLPOP. Timeouts need an `Io` that runs network
-    /// operations in a batch, such as `Io.Threaded` or zio.
-    read_timeout: ?std.Io.Duration = null,
+    /// `error.Timeout`. Blocking commands such as BLPOP wait for their reply
+    /// up to their own timeout plus 10 seconds instead. Commands that take
+    /// longer on the server, such as KEYS or a slow script, need a longer
+    /// one. Timeouts need an `Io` that runs network operations in a batch,
+    /// such as `Io.Threaded` or zio.
+    read_timeout: ?std.Io.Duration = .fromSeconds(5),
     /// The longest each write to the server may wait, or null to wait
     /// forever. A write that runs out of time breaks the connection with
     /// `error.Timeout`.
-    write_timeout: ?std.Io.Duration = null,
+    write_timeout: ?std.Io.Duration = .fromSeconds(5),
     /// The ACL user to authenticate as. It's only sent with `password`. Null
     /// authenticates as the default user, which is what `requirepass`
     /// protects.
     username: ?[]const u8 = null,
-    /// If set, the connection sends AUTH right after connecting. Any error
-    /// reply to it, such as a wrong password or a server without one, is
+    /// If set, the connection sends AUTH right after connecting. A rejected
+    /// password or username, or a server without a password, is
     /// `error.AuthenticationFailed`.
     password: ?[]const u8 = null,
     /// Connect over TLS, with what the context loaded. It has to stay valid
@@ -207,7 +237,7 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
 
     const connect_options: std.Io.net.IpAddress.ConnectOptions = .{
         .mode = .stream,
-        .timeout = options.connect_timeout,
+        .timeout = ioTimeout(options.connect_timeout),
     };
     const stream = if (std.Io.net.IpAddress.resolve(io, host, port)) |address|
         try address.connect(io, connect_options)
@@ -240,6 +270,7 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
         .stream_writer = .init(stream, io, stream_write_buffer, ioTimeout(options.write_timeout)),
         .read_buffer = read_buffer,
         .write_buffer = write_buffer,
+        .read_timeout = ioTimeout(options.read_timeout),
     };
 
     if (tls) |t| {
@@ -265,7 +296,10 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
     }
     errdefer if (self.tls) |t| t.conn.deinit();
 
-    if (options.password) |password| try self.auth(options.username, password);
+    if (options.password) |password| {
+        try self.auth(options.username, password);
+        self.used = false;
+    }
 }
 
 /// What replies are read from: ztls's reader on a TLS connection, or the
@@ -305,14 +339,56 @@ fn writeError(self: *const Connection) ?Error {
     return self.stream_writer.err;
 }
 
-/// AUTH [username] password - Authenticate the connection. Any error reply
-/// is `error.AuthenticationFailed`.
+/// AUTH [username] password - Authenticate the connection. An error reply
+/// about the credentials is `error.AuthenticationFailed`. Others, such as a
+/// server with too many clients, are `error.RedisError`.
 fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
     const args: []const []const u8 = if (username) |user| &.{ "AUTH", user, password } else &.{ "AUTH", password };
-    self.command(args, protocol.readOk, .{}) catch |err| switch (err) {
-        error.RedisError => return error.AuthenticationFailed,
-        else => |e| return e,
+    var r = try self.send(args);
+    defer r.deinit();
+    if (try r.peekError()) |message| {
+        if (isAuthError(message)) return error.AuthenticationFailed;
+    }
+    try protocol.readOk(&r);
+}
+
+/// Whether an error reply to AUTH is about the credentials.
+fn isAuthError(message: []const u8) bool {
+    const prefixes = [_][]const u8{
+        "WRONGPASS",
+        "NOPERM",
+        "NOAUTH",
+        // A password sent to a server without one.
+        "ERR AUTH",
+        "ERR Client sent AUTH",
+        // Before Redis 6.
+        "ERR invalid password",
     };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, message, prefix)) return true;
+    }
+    return false;
+}
+
+/// What an error reply says about sending the command again; see
+/// `ErrorReply`.
+fn classifyErrorReply(message: []const u8) ErrorReply {
+    const code = message[0 .. std.mem.indexOfScalar(u8, message, ' ') orelse message.len];
+    const temporary = [_][]const u8{ "LOADING", "MASTERDOWN", "CLUSTERDOWN", "TRYAGAIN", "NOREPLICAS" };
+    for (temporary) |t| {
+        if (std.mem.eql(u8, code, t)) return .temporary;
+    }
+    if (std.mem.eql(u8, code, "READONLY")) return .reconnect;
+    if (std.mem.startsWith(u8, message, "ERR max number of clients reached")) return .reconnect;
+    return .none;
+}
+
+/// How long to wait for the reply of a blocking command with `timeout`:
+/// 10 seconds more, so a slow network doesn't break the connection, or
+/// forever with no timeout.
+fn blockingWait(timeout: ?std.Io.Duration) std.Io.Timeout {
+    const t = timeout orelse return .none;
+    return ioTimeout(.{ .nanoseconds = @max(t.nanoseconds, 0) +| 10 * std.time.ns_per_s });
 }
 
 fn ioTimeout(duration: ?std.Io.Duration) std.Io.Timeout {
@@ -352,8 +428,20 @@ pub fn query(self: *Connection, name: []const u8, args: []const []const u8) !Rep
     for (multi_reply_commands) |command_name| {
         if (std.ascii.eqlIgnoreCase(name, command_name)) return error.UnsupportedCommand;
     }
-    return self.sendWith(protocol.writeNamedCommand, .{ name, args });
+    // Their timeout is somewhere in the arguments, so wait as long as it
+    // takes.
+    const wait: ?std.Io.Timeout = for (blocking_commands) |command_name| {
+        if (std.ascii.eqlIgnoreCase(name, command_name)) break .none;
+    } else null;
+    return self.sendWaiting(protocol.writeNamedCommand, .{ name, args }, wait);
 }
+
+/// Commands that can wait on the server for longer than `read_timeout`, so
+/// `query` waits for their reply as long as it takes.
+const blocking_commands = [_][]const u8{
+    "BLPOP",    "BRPOP",  "BLMOVE", "BRPOPLPUSH", "BLMPOP", "BZPOPMIN",
+    "BZPOPMAX", "BZMPOP", "XREAD",  "XREADGROUP", "WAIT",   "WAITAOF",
+};
 
 /// Commands after which the server sends more than one reply, or keeps
 /// sending, so a single `Reply` would leave data on the connection.
@@ -369,6 +457,8 @@ fn begin(self: *Connection) error{ConnectionBroken}!void {
     std.debug.assert(self.pipelined == 0); // a Pipeline has commands that weren't executed
     if (self.broken) return error.ConnectionBroken;
     self.phase = .writing;
+    self.blocking = false;
+    self.error_reply = .none;
 }
 
 /// Send a command given as a list of arguments and return a cursor over its
@@ -382,14 +472,25 @@ fn send(self: *Connection, args: []const []const u8) Error!Reply {
 /// over it. Any error while writing breaks the connection, since part of the
 /// command may be sent.
 pub fn sendWith(self: *Connection, comptime writeFn: anytype, write_args: anytype) Error!Reply {
+    return self.sendWaiting(writeFn, write_args, null);
+}
+
+/// Like `sendWith`. For a blocking command, `wait` is how long to wait for
+/// the reply to start, in place of `read_timeout`.
+fn sendWaiting(self: *Connection, comptime writeFn: anytype, write_args: anytype, wait: ?std.Io.Timeout) Error!Reply {
     try self.begin();
     @call(.auto, writeFn, .{self.writer()} ++ write_args) catch |err| return self.writeFailed(err);
     self.writer().flush() catch |err| return self.writeFailed(err);
     self.phase = .waiting;
+    self.blocking = wait != null;
     var reply = self.openReply();
     errdefer reply.deinit();
-    _ = try reply.peekKind();
+    if (wait) |t| self.stream_reader.timeout = t;
+    defer self.stream_reader.timeout = self.read_timeout;
+    const message = try reply.peekError();
     self.phase = .reading;
+    self.used = true;
+    self.error_reply = if (message) |m| classifyErrorReply(m) else .none;
     return reply;
 }
 
@@ -423,7 +524,12 @@ fn command(self: *Connection, args: []const []const u8, comptime readFn: anytype
 
 /// Like `command`, for a command written by `writeFn(writer, write_args...)`.
 fn commandWith(self: *Connection, comptime writeFn: anytype, write_args: anytype, comptime readFn: anytype, extra: anytype) !Payload(@TypeOf(readFn)) {
-    var r = try self.sendWith(writeFn, write_args);
+    return self.commandWaiting(writeFn, write_args, null, readFn, extra);
+}
+
+/// Like `commandWith`, waiting for the reply like `sendWaiting`.
+fn commandWaiting(self: *Connection, comptime writeFn: anytype, write_args: anytype, wait: ?std.Io.Timeout, comptime readFn: anytype, extra: anytype) !Payload(@TypeOf(readFn)) {
+    var r = try self.sendWaiting(writeFn, write_args, wait);
     defer r.deinit();
     return @call(.auto, readFn, .{&r} ++ extra);
 }
@@ -913,8 +1019,8 @@ pub fn rpopCount(self: *Connection, key: []const u8, count: usize) !iterator.Str
 ///
 /// Returns the list's key and the element, borrowed from the read buffer,
 /// or null on timeout. A zero timeout waits 1 ms, the shortest Redis allows.
-/// The result holds the connection until `deinit`. A `read_timeout` on the
-/// connection has to be longer than `timeout`.
+/// The result holds the connection until `deinit`. The reply is waited for
+/// up to `timeout` plus 10 seconds, whatever the `read_timeout`.
 ///
 /// The key and the element together, with their headers, have to fit in
 /// the read buffer. As with `lpop`, one that doesn't is lost; use
@@ -930,7 +1036,7 @@ pub fn brpop(self: *Connection, keys: []const []const u8, timeout: ?std.Io.Durat
 }
 
 fn blockingPop(self: *Connection, name: []const u8, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
-    return .init(try self.sendWith(protocol.writeBlockingPop, .{ name, keys, timeout }));
+    return .init(try self.sendWaiting(protocol.writeBlockingPop, .{ name, keys, timeout }, blockingWait(timeout)));
 }
 
 /// BLPOP key [key ...] timeout - Like `blpop`, but the key and the element
@@ -946,7 +1052,7 @@ pub fn brpopAlloc(self: *Connection, allocator: Allocator, keys: []const []const
 }
 
 fn blockingPopAlloc(self: *Connection, name: []const u8, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
-    return self.commandWith(protocol.writeBlockingPop, .{ name, keys, timeout }, protocol.readKeyValueAlloc, .{allocator});
+    return self.commandWaiting(protocol.writeBlockingPop, .{ name, keys, timeout }, blockingWait(timeout), protocol.readKeyValueAlloc, .{allocator});
 }
 
 /// LMOVE source destination LEFT|RIGHT LEFT|RIGHT - Move an element from
@@ -975,14 +1081,16 @@ pub fn lmoveBuf(self: *Connection, buf: []u8, source: []const u8, destination: [
 /// it's null. Returns null on timeout. See `blpop` about timeouts.
 pub fn blmove(self: *Connection, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !BorrowedString {
     var timeout_buf: [32]u8 = undefined;
-    return .init(try self.send(&.{ "BLMOVE", source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) }));
+    const args: []const []const u8 = &.{ "BLMOVE", source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) };
+    return .init(try self.sendWaiting(protocol.writeCommand, .{args}, blockingWait(timeout)));
 }
 
 /// BLMOVE - Like `blmove`, with the element copied into memory from
 /// `allocator`
 pub fn blmoveAlloc(self: *Connection, allocator: Allocator, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !?[]u8 {
     var timeout_buf: [32]u8 = undefined;
-    return self.command(&.{ "BLMOVE", source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) }, protocol.readBulkAlloc, .{allocator});
+    const args: []const []const u8 = &.{ "BLMOVE", source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) };
+    return self.commandWaiting(protocol.writeCommand, .{args}, blockingWait(timeout), protocol.readBulkAlloc, .{allocator});
 }
 
 /// LINSERT key BEFORE|AFTER pivot element - Insert an element before or
@@ -1424,6 +1532,15 @@ test "commands with long lists" {
         try std.testing.expectEqualStrings("long_list", popped.value.?.key);
     }
     _ = try conn.del(&.{ "long_list", "long_set", "long_zset" });
+}
+
+test "classifyErrorReply" {
+    try std.testing.expectEqual(.temporary, classifyErrorReply("LOADING Redis is loading the dataset in memory"));
+    try std.testing.expectEqual(.temporary, classifyErrorReply("TRYAGAIN"));
+    try std.testing.expectEqual(.reconnect, classifyErrorReply("READONLY You can't write against a read only replica."));
+    try std.testing.expectEqual(.reconnect, classifyErrorReply("ERR max number of clients reached"));
+    try std.testing.expectEqual(.none, classifyErrorReply("ERR unknown command 'X'"));
+    try std.testing.expectEqual(.none, classifyErrorReply("LOADINGX"));
 }
 
 test "a read buffer below the minimum is rejected" {
@@ -1922,20 +2039,44 @@ test "lists" {
 }
 
 test "read_timeout breaks a connection that waits too long" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    // The second command gets no answer.
+    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{ "+PONG\r\n", "" }, .hold });
+    defer serving.cancel(io) catch {};
+
     var conn: Connection = undefined;
-    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{
+    try conn.connect(std.testing.allocator, io, "127.0.0.1", server.port(), .{
         .read_timeout = .fromMilliseconds(100),
         .write_timeout = .fromMilliseconds(100),
     });
     defer conn.close();
 
-    // Replies that come at once are read as usual.
     try conn.ping();
-
-    // BLPOP waits longer than the read timeout.
-    _ = try conn.del(&.{"read_timeout_list"});
-    try std.testing.expectError(error.Timeout, conn.blpopAlloc(std.testing.allocator, &.{"read_timeout_list"}, .fromSeconds(5)));
+    try std.testing.expectError(error.Timeout, conn.ping());
+    try std.testing.expectEqual(.waiting, conn.phase);
     try std.testing.expectError(error.ConnectionBroken, conn.ping());
+}
+
+test "a blocking command waits longer than read_timeout" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{
+        .read_timeout = .fromMilliseconds(100),
+    });
+    defer conn.close();
+
+    _ = try conn.del(&.{"read_timeout_list"});
+    try std.testing.expectEqual(null, try conn.blpopAlloc(std.testing.allocator, &.{"read_timeout_list"}, .fromMilliseconds(300)));
+    {
+        var reply = try conn.query("BLPOP", &.{ "read_timeout_list", "0.3" });
+        defer reply.deinit();
+        try std.testing.expectEqual(null, try reply.readArray());
+    }
+    // The read timeout is back for the next command.
+    try std.testing.expectEqual(std.Io.Timeout.none, blockingWait(null));
+    try std.testing.expectEqual(conn.read_timeout, conn.stream_reader.timeout);
+    try conn.ping();
 }
 
 test "blpop and brpop" {

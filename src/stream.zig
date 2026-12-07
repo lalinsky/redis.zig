@@ -9,7 +9,7 @@
 //! has to run network reads and writes in a batch, and cancel one that
 //! timed out, since `operateTimeout` doesn't cancel it yet
 //! (https://codeberg.org/ziglang/zig/issues/36897). `Io.Threaded` and zio
-//! (https://github.com/lalinsky/zio) do. `Io.Uring` panics as of Zig 0.17.1.
+//! (https://github.com/lalinsky/zio) do.
 
 const std = @import("std");
 const Io = std.Io;

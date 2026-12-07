@@ -66,7 +66,9 @@ pool: Pool,
 /// Loaded from `Options.tls`, and shared by the pool's connections.
 tls_context: ?*Connection.TlsContext,
 retry_attempts: usize,
-retry_interval: std.Io.Duration,
+min_retry_backoff: std.Io.Duration,
+max_retry_backoff: std.Io.Duration,
+retry_read_timeouts: bool,
 
 pub const Options = struct {
     /// The most connections open at once: idle, in use or being opened. At
@@ -92,18 +94,19 @@ pub const Options = struct {
     /// `error.ReadBufferTooSmall`.
     read_buffer_size: usize = 4096,
     write_buffer_size: usize = 4096,
-    connect_timeout: std.Io.Timeout = .none,
-    /// See `Connection.Options.read_timeout`. It has to be longer than the
-    /// timeout of blocking commands such as BLPOP, or they break their
-    /// connection with `error.Timeout`.
-    read_timeout: ?std.Io.Duration = null,
+    /// See `Connection.Options.connect_timeout`.
+    connect_timeout: ?std.Io.Duration = null,
+    /// See `Connection.Options.read_timeout`. A command whose reply doesn't
+    /// start to arrive in time isn't retried, unless `retry_read_timeouts`
+    /// is set.
+    read_timeout: ?std.Io.Duration = .fromSeconds(5),
     /// See `Connection.Options.write_timeout`.
-    write_timeout: ?std.Io.Duration = null,
+    write_timeout: ?std.Io.Duration = .fromSeconds(5),
     /// The ACL user to authenticate as; see `password`. Null authenticates
     /// as the default user, which is what `requirepass` protects.
     username: ?[]const u8 = null,
-    /// If set, each connection sends AUTH right after connecting. Any error
-    /// reply to it, such as a wrong password or a server without one, is
+    /// If set, each connection sends AUTH right after connecting. A rejected
+    /// password or username, or a server without a password, is
     /// `error.AuthenticationFailed`, which isn't retried. `username` is only
     /// sent with a password. The client keeps a reference to `username` and `password`,
     /// so they have to stay valid until `deinit`.
@@ -111,14 +114,32 @@ pub const Options = struct {
     /// Connect over TLS. `init` loads the certificates once, and all
     /// connections share them; see `Connection.TlsContext.Options`.
     tls: ?Connection.TlsContext.Options = null,
-    /// How many times a command is sent again on a new connection after its
-    /// connection broke before the reply started to arrive (an error while
-    /// writing or reading, other than a cancelation). The server may have
-    /// run the command before the connection broke, so a retry can apply it
-    /// twice, such as an INCR or an LPUSH. Set it to 0 if that is not
-    /// acceptable.
-    retry_attempts: usize = 2,
-    retry_interval: std.Io.Duration = .{ .nanoseconds = 0 },
+    /// How many times a command is sent again when it fails before the
+    /// server could have run it, or when the server couldn't run it for now:
+    ///
+    /// - Connecting failed. Nothing was sent.
+    /// - The connection broke while the command was being written, or while
+    ///   waiting for its reply. The server may have run the command before
+    ///   the connection broke, so a retry can apply it twice, such as an
+    ///   INCR or an LPUSH. Set this to 0 if that is not acceptable.
+    /// - The reply is an error that says the server can't run commands for
+    ///   a while, such as LOADING, READONLY after a failover, or too many
+    ///   clients.
+    ///
+    /// Once the reply starts to arrive, the command has run, so a broken
+    /// connection isn't retried then. Neither is a canceled task, a rejected
+    /// password, `error.PoolTimeout` or a TLS error.
+    retry_attempts: usize = 3,
+    /// How long to wait before the first retry. Each next one waits twice
+    /// as long, up to `max_retry_backoff`, less a random part of up to a
+    /// half, so clients that failed together don't retry together.
+    min_retry_backoff: std.Io.Duration = .fromMilliseconds(10),
+    max_retry_backoff: std.Io.Duration = .fromSeconds(1),
+    /// Retry a command whose reply didn't start to arrive within
+    /// `read_timeout`. A slow server may still be running it, and gets it
+    /// again, so this is off by default. Blocking commands such as BLPOP
+    /// are never retried after a read timeout.
+    retry_read_timeouts: bool = false,
 };
 
 // Re-export types for convenience
@@ -183,7 +204,9 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
         }),
         .tls_context = tls_context,
         .retry_attempts = options.retry_attempts,
-        .retry_interval = options.retry_interval,
+        .min_retry_backoff = options.min_retry_backoff,
+        .max_retry_backoff = options.max_retry_backoff,
+        .retry_read_timeouts = options.retry_read_timeouts,
     };
 }
 
@@ -244,8 +267,7 @@ pub fn query(self: *Client, comptime name: []const u8, args: []const []const u8)
 }
 
 /// Run `func(conn, args...)`, a `Connection` method, on a pooled
-/// connection, and retry it on a new one if the connection broke before the
-/// server could have run the command; see `Connection.phase`.
+/// connection, and retry it as `Options.retry_attempts` describes.
 ///
 /// An error that leaves the connection in step with the server, such as a
 /// Redis error reply, is returned and the connection goes back to the pool.
@@ -253,25 +275,61 @@ pub fn query(self: *Client, comptime name: []const u8, args: []const []const u8)
 /// the pool in its `deinit`.
 fn run(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
     var attempts: usize = 0;
+    // Idle connections that the server closed fail before the command
+    // reaches it. They are retried without counting, as many times as
+    // there can be idle connections.
+    var stale: usize = 0;
     while (true) {
         const conn = try self.acquire(&attempts);
+        const used = conn.used;
         var result = @call(.auto, func, .{conn} ++ args) catch |err| {
             if (!conn.broken) {
-                self.pool.release(conn);
+                const error_reply = conn.error_reply;
+                if (error_reply == .reconnect) self.pool.discard(conn) else self.pool.release(conn);
+                if (err == error.RedisError and error_reply != .none and try self.retry(&attempts, "command", err)) continue;
                 return err;
             }
             const phase = conn.phase;
+            const blocking = conn.blocking;
             self.pool.discard(conn);
-            if (phase != .reading and try self.retry(&attempts, "command", err)) continue;
+            if (!self.canResend(phase, blocking, err)) return err;
+            if (used and err != error.Timeout and retryable(err) and stale < self.pool.max_size) {
+                log.debug("{f} idle connection failed: {}", .{ self.address(), err });
+                stale += 1;
+                continue;
+            }
+            if (try self.retry(&attempts, "command", err)) continue;
             return err;
         };
         if (heldReply(ReturnType(func), &result)) |reply| {
             reply.pool = &self.pool;
+            // A cursor from `query` whose reply is an error that says to try
+            // again, which the other commands would have returned above.
+            if (conn.error_reply == .reconnect) conn.broken = true;
+            if (conn.error_reply != .none and attempts < self.retry_attempts) {
+                reply.deinit();
+                _ = try self.retry(&attempts, "command", error.RedisError);
+                continue;
+            }
         } else {
             self.pool.release(conn);
         }
         return result;
     }
+}
+
+/// Whether a command whose connection broke with `err` in `phase` may be
+/// sent again.
+fn canResend(self: *const Client, phase: Connection.Phase, blocking: bool, err: anyerror) bool {
+    return switch (phase) {
+        // The server didn't get the whole command.
+        .writing => true,
+        // A read timeout here most likely means a slow server, which may
+        // still be running the command.
+        .waiting => err != error.Timeout or (self.retry_read_timeouts and !blocking),
+        // The server ran the command.
+        .reading => false,
+    };
 }
 
 /// Take a connection from the pool, opening one if needed, and retry if
@@ -300,28 +358,48 @@ fn address(self: *const Client) Server {
 }
 
 /// Decide whether to try again after `err`, and if so, count the attempt and
-/// wait. A canceled task is never retried: `error.Canceled` is reported only
-/// once, so retrying would lose the cancelation. Neither is a rejected
-/// password, which would only be rejected again, nor a timeout waiting for
-/// a connection from the pool, which would only wait again, nor a TLS error,
-/// such as a rejected certificate or an alert from the server.
+/// wait; see `Options.min_retry_backoff`.
 fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.Io.Cancelable!bool {
-    switch (err) {
-        error.Canceled, error.AuthenticationFailed, error.PoolTimeout, error.TlsNotEnabled => return false,
-        else => {},
-    }
-    if (isTlsError(err)) return false;
+    if (!retryable(err)) return false;
     if (attempts.* >= self.retry_attempts) return false;
     attempts.* += 1;
-    log.debug("{f} {s} failed: {}, retry {d}/{d}", .{
+    const delay = self.backoff(attempts.*);
+    log.debug("{f} {s} failed: {}, retry {d}/{d} in {d} ms", .{
         self.address(),
         what,
         err,
         attempts.*,
         self.retry_attempts,
+        delay.toMilliseconds(),
     });
-    try self.io.sleep(self.retry_interval, .awake);
+    try self.io.sleep(delay, .awake);
     return true;
+}
+
+/// Whether `err` may go away on another attempt. A canceled task is never
+/// retried: `error.Canceled` is reported only once, so retrying would lose
+/// the cancelation. Neither is a rejected password, which would only be
+/// rejected again, nor a timeout waiting for a connection from the pool,
+/// which would only wait again, nor a TLS error, such as a rejected
+/// certificate or an alert from the server.
+fn retryable(err: anyerror) bool {
+    return switch (err) {
+        error.Canceled, error.AuthenticationFailed, error.PoolTimeout, error.TlsNotEnabled => false,
+        else => !isTlsError(err),
+    };
+}
+
+/// How long to wait before retry number `attempt`, counted from 1.
+fn backoff(self: *const Client, attempt: usize) std.Io.Duration {
+    const min = @max(self.min_retry_backoff.nanoseconds, 0);
+    const max = @max(self.max_retry_backoff.nanoseconds, min);
+    const shift: u7 = @intCast(@min(attempt - 1, 64));
+    const full = @min(min <<| shift, max);
+    const half = @divFloor(full, 2);
+    var bytes: [8]u8 = undefined;
+    self.io.random(&bytes);
+    const random: i96 = std.mem.readInt(u64, &bytes, .little);
+    return .{ .nanoseconds = half + @mod(random, full - half + 1) };
 }
 
 fn ReturnType(comptime func: anytype) type {
@@ -1048,6 +1126,31 @@ test "Client over TLS" {
     _ = try client.del(&.{"client_tls_key"});
 }
 
+test "Client replaces a TLS connection the server closed while idle" {
+    if (!tls.enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    var client = try Client.init(std.testing.allocator, io, "localhost:26381", .{
+        .retry_attempts = 0,
+        .tls = .{
+            .ca = .{ .file = "testdata/tls/ca.pem" },
+            .client_cert = .{ .cert_file = "testdata/tls/client.pem", .key_file = "testdata/tls/client-key.pem" },
+        },
+    });
+    defer client.deinit();
+
+    {
+        var reply = try client.query("CONFIG", &.{ "SET", "timeout", "1" });
+        reply.deinit();
+    }
+    defer if (client.query("CONFIG", &.{ "SET", "timeout", "0" })) |reply| {
+        var r = reply;
+        r.deinit();
+    } else |_| {};
+    try client.ping();
+    try io.sleep(.fromMilliseconds(2500), .awake);
+    try client.ping();
+}
+
 test "Client get/set" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
     defer client.deinit();
@@ -1075,7 +1178,7 @@ test "Client auth" {
     }
 
     // A rejected password isn't retried: with a retry, this would wait.
-    var rejected = try Client.init(std.testing.allocator, io, "127.0.0.1:26380", .{ .password = "wrong", .retry_interval = .fromSeconds(5) });
+    var rejected = try Client.init(std.testing.allocator, io, "127.0.0.1:26380", .{ .password = "wrong", .min_retry_backoff = .fromSeconds(5) });
     defer rejected.deinit();
     const start = std.Io.Clock.awake.now(io);
     try std.testing.expectError(error.AuthenticationFailed, rejected.ping());
@@ -1448,11 +1551,124 @@ test "a command is retried until its reply starts" {
     try std.testing.expectError(error.EndOfStream, client.getBuf(&value_buf, "k"));
 }
 
+/// A client for `server` that waits at most 2 seconds for a reply, so a
+/// test fails instead of hanging.
+fn initFake(server: *testing.FakeServer, buf: *[32]u8, options: Options) !Client {
+    var opts = options;
+    opts.read_timeout = opts.read_timeout orelse .fromSeconds(2);
+    return Client.init(std.testing.allocator, std.testing.io, try std.fmt.bufPrint(buf, "127.0.0.1:{d}", .{server.port()}), opts);
+}
+
+test "a read timeout isn't retried" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{""}, .hold });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{ .read_timeout = .fromMilliseconds(100) });
+    defer client.deinit();
+    // A retry would connect again, and wait for a reply that never comes.
+    const start = std.Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Timeout, client.ping());
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 190);
+}
+
+test "temporary error replies are retried" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    const S = struct {
+        fn serve(srv: *testing.FakeServer, _io: std.Io) !void {
+            try srv.serve(_io, &.{
+                "-LOADING Redis is loading the dataset in memory\r\n",
+                "+PONG\r\n",
+                "-TRYAGAIN\r\n",
+                "+PONG\r\n",
+                "-READONLY You can't write against a read only replica.\r\n",
+            }, .hold);
+            // After READONLY, the client connects again.
+            try srv.serve(_io, &.{ "+OK\r\n", "-ERR unknown command\r\n" }, .hold);
+        }
+    };
+    var serving = try io.concurrent(S.serve, .{ &server, io });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{});
+    defer client.deinit();
+    try client.ping();
+    {
+        var reply = try client.query("PING", &.{});
+        defer reply.deinit();
+        try std.testing.expectEqualStrings("PONG", (try reply.readString()).?);
+    }
+    try client.set("k", "v", .none);
+    try std.testing.expectError(error.RedisError, client.ping());
+}
+
+test "an idle connection the server closed is replaced without counting a retry" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    const S = struct {
+        fn serve(srv: *testing.FakeServer, _io: std.Io) !void {
+            try srv.serve(_io, &.{"+PONG\r\n"}, .close);
+            try srv.serve(_io, &.{"+PONG\r\n"}, .hold);
+        }
+    };
+    var serving = try io.concurrent(S.serve, .{ &server, io });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{ .retry_attempts = 0 });
+    defer client.deinit();
+    try client.ping();
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try client.ping();
+}
+
+test "too many clients while connecting is retried" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    const S = struct {
+        fn serve(srv: *testing.FakeServer, _io: std.Io) !void {
+            try srv.serve(_io, &.{"-ERR max number of clients reached\r\n"}, .close);
+            try srv.serve(_io, &.{ "+OK\r\n", "+PONG\r\n" }, .hold);
+        }
+    };
+    var serving = try io.concurrent(S.serve, .{ &server, io });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{ .password = "secret" });
+    defer client.deinit();
+    try client.ping();
+}
+
+test "backoff" {
+    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{
+        .min_retry_backoff = .fromMilliseconds(10),
+        .max_retry_backoff = .fromMilliseconds(30),
+    });
+    defer client.deinit();
+    for (0..20) |_| {
+        const first = client.backoff(1).toMilliseconds();
+        try std.testing.expect(first >= 5 and first <= 10);
+        const second = client.backoff(2).toMilliseconds();
+        try std.testing.expect(second >= 10 and second <= 20);
+        const capped = client.backoff(100).toMilliseconds();
+        try std.testing.expect(capped >= 15 and capped <= 30);
+    }
+}
+
 test "retry after server restart" {
     const io = std.testing.io;
     var client = try Client.init(std.testing.allocator, io, "127.0.0.1:26379", .{
         .retry_attempts = 5,
-        .retry_interval = .fromMilliseconds(500),
+        .min_retry_backoff = .fromMilliseconds(100),
     });
     defer client.deinit();
 

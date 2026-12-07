@@ -12,7 +12,7 @@ Requires Zig 0.17.
 - RESP2 protocol implementation, for Redis 6.2 and later (7.0 for `expiretime`)
 - String, key, hash, list, set and sorted set commands
 - Iterators and borrowed values that read replies without allocating
-- Retry logic with configurable attempts and intervals
+- Timeouts, and retries with backoff
 
 ## Example
 
@@ -260,8 +260,8 @@ buffer.
 - `ltrim(key, start, stop)` - Keep only a range of elements
 
 The timeout of `blpop`, `brpop` and `blmove` is a `?std.Io.Duration`: null waits
-forever, and a zero duration returns almost at once. A `read_timeout` has to
-be longer than it.
+forever, and a zero duration returns almost at once. They wait for their
+reply up to their timeout plus 10 seconds, whatever the `read_timeout`.
 
 ### Set Commands
 
@@ -348,7 +348,8 @@ for (0..len) |_| {
   wasn't read, so you can stop reading at any point.
 - A Redis error reply returns `error.RedisError` from a typed read, such as
   `readString` or `readInteger`, also for an element inside an array.
-  Reading can continue with the next value. `readValue(allocator)` doesn't
+  Reading can continue with the next value. `peekError()` returns the
+  error's message without consuming it. `readValue(allocator)` doesn't
   return the error; it gives a `redis.Value` with the `err` tag instead.
   Free the value with `value.deinit(allocator)`.
 
@@ -397,19 +398,53 @@ pipelines hold theirs until `deinit`.
 The pool itself is in `src/resource_pool.zig`, a generic pool that depends
 only on `std`.
 
+### Timeouts
+
+Each read from the server and each write to it waits at most 5 seconds
+(`read_timeout`, `write_timeout`; null waits forever). One that runs out of
+time returns `error.Timeout` and closes the connection. Commands that run
+long on the server, such as KEYS or a slow script, need a longer
+`read_timeout`. Blocking commands such as `blpop` wait up to their own
+timeout plus 10 seconds instead, and `query` with a blocking command, such
+as BLPOP or XREAD, waits as long as it takes.
+
+`connect_timeout` limits opening a connection. It's off by default, because
+`Io.Threaded` doesn't support it yet.
+
 ### Errors and Retries
 
 An error that leaves the connection in step with the server, such as a Redis
 error reply, running out of memory or a value of the wrong type, is returned
 and the connection stays usable. An error while reading or writing, after
-which the rest of a reply is unknown, breaks the connection. On `Client`, a
-broken connection is closed, and if the reply hadn't started to arrive, the
-command is retried on a new one (`retry_attempts`, 2 by default), unless the
-task was canceled. Once the reply starts, the command has run, so it isn't
-retried. Pipelines aren't retried. A connection can also break after the
-server ran the command but before the reply arrived, so a retry can apply
-it twice. Set `retry_attempts = 0` where that matters. On a dedicated `Connection`,
-commands then return `error.ConnectionBroken`; close it and connect again.
+which the rest of a reply is unknown, breaks the connection. On a dedicated
+`Connection`, commands then return `error.ConnectionBroken`; close it and
+connect again.
+
+`Client` sends a command again, up to `retry_attempts` times (3 by
+default), when:
+
+- connecting fails;
+- the connection breaks before the reply starts to arrive. A pooled
+  connection that the server closed while it was idle is replaced without
+  counting as a retry;
+- the reply is an error that says the server can't run commands for now:
+  LOADING, READONLY after a failover, TRYAGAIN, MASTERDOWN, CLUSTERDOWN,
+  NOREPLICAS, or too many clients.
+
+The first retry waits up to 10 ms, and each next one up to twice as long,
+at most 1 s (`min_retry_backoff`, `max_retry_backoff`). A broken connection isn't
+retried once the reply has started, since the command has run. Neither is
+a read timeout, since a slow server may still be running the command
+(`retry_read_timeouts` turns that on, except for blocking commands), a
+canceled task, a rejected password, `error.PoolTimeout`, a TLS error or a
+pipeline.
+
+If the connection breaks after the server got the command but before the
+reply arrived, the server may have run it, and a retry runs it again. An
+INCR or an LPUSH then applies twice, and other commands report what the
+second run found: SETNX that the key wasn't set, DEL 0, RENAME that the key
+doesn't exist, and a pop loses the element the first run removed. Set
+`retry_attempts = 0` where that matters; it turns off all retries.
 
 ### Server Commands
 
