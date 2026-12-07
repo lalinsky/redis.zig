@@ -102,12 +102,8 @@ Load one with `redis.tls.CertKeyPair.fromFilePath` and pass it as
 `.auth`. The trust store and the certificate have to outlive the client.
 
 Without TLS in the build, connecting with the `tls` option fails with
-`error.TlsNotEnabled`; `redis.tls.enabled` tells which it is. The TLS
-handshake needs about 64 KiB of stack. `connect_timeout` doesn't cover the
-handshake; set `read_timeout` to limit it, or a server that never answers
-it, such as one that doesn't speak TLS, can make connecting wait forever.
-
-TLS errors, such as a rejected certificate, aren't retried.
+`error.TlsNotEnabled`; `redis.tls.enabled` tells which it is.
+`read_timeout`, not `connect_timeout`, limits the handshake.
 
 ### Memory
 
