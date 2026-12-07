@@ -106,8 +106,9 @@ authorities, and against the host, or `server_name` if set. For a server
 with a certificate from your own CA, give the CA's PEM file as
 `.ca = .{ .file = "ca.pem" }`.
 
-Redis itself requires a client certificate by default
-(`tls-auth-clients yes`), though managed services often don't:
+If the server asks for a client certificate, give it as `client_cert`.
+Redis servers with TLS enabled do by default; hosted services usually
+don't:
 
 ```zig
 .tls = .{
