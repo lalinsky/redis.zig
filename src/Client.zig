@@ -244,6 +244,13 @@ pub fn query(self: *Client, comptime name: []const u8, args: []const []const u8)
 }
 
 fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply {
+    return self.startPooled(protocol.writeNamedCommand, .{ name, args });
+}
+
+/// Send a command written by `writeFn(writer, write_args...)` on a pooled
+/// connection and return a cursor over its reply, which holds the
+/// connection.
+fn startPooled(self: *Client, comptime writeFn: anytype, write_args: anytype) !Reply {
     var attempts: usize = 0;
     while (true) {
         const conn = self.pool.acquire() catch |err| {
@@ -251,7 +258,7 @@ fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply
             return err;
         };
 
-        if (startQuery(conn, name, args)) |reply| {
+        if (startQuery(conn, writeFn, write_args)) |reply| {
             var result = reply;
             result.pool = &self.pool;
             return result;
@@ -265,8 +272,8 @@ fn queryPooled(self: *Client, name: []const u8, args: []const []const u8) !Reply
 
 /// Send the command and wait for its reply to start, so a stale connection
 /// is noticed while the command can still be retried.
-fn startQuery(conn: *Connection, name: []const u8, args: []const []const u8) !Reply {
-    var reply = try conn.query(name, args);
+fn startQuery(conn: *Connection, comptime writeFn: anytype, write_args: anytype) !Reply {
+    var reply = try conn.sendWith(writeFn, write_args);
     errdefer conn.reply_open = false;
     _ = try reply.peekKind();
     return reply;
@@ -395,10 +402,7 @@ pub fn setxx(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) 
 /// See `Connection.setget`. The result holds a pooled connection until
 /// `deinit`.
 pub fn setget(self: *Client, key: []const u8, value: []const u8, expiry: Expiry) !BorrowedString {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    const args = protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"});
-    return .init(try self.queryPooled("SET", args[1..]));
+    return .init(try self.startPooled(protocol.writeSet, .{ key, value, expiry, &.{"GET"} }));
 }
 
 pub fn setgetAlloc(self: *Client, allocator: Allocator, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
@@ -452,9 +456,7 @@ pub fn incrbyfloat(self: *Client, key: []const u8, delta: f64) !f64 {
 /// See `Connection.getex`. The result holds a pooled connection until
 /// `deinit`.
 pub fn getex(self: *Client, key: []const u8, expiry: Expiry) !BorrowedString {
-    var args_buf: [3][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    return .init(try self.queryPooled("GETEX", protocol.getexArgs(&args_buf, &num_buf, key, expiry)));
+    return .init(try self.startPooled(protocol.writeGetex, .{ key, expiry }));
 }
 
 pub fn getexAlloc(self: *Client, allocator: Allocator, key: []const u8, expiry: Expiry) !?[]u8 {
@@ -630,11 +632,7 @@ pub fn hvals(self: *Client, key: []const u8) !iterator.StringIterator {
 /// See `Connection.hmget`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn hmget(self: *Client, key: []const u8, fields: []const []const u8) !iterator.NullableStringIterator {
-    if (fields.len > Connection.max_keys) return error.TooManyKeys;
-    var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
-    args_buf[0] = key;
-    @memcpy(args_buf[1 .. 1 + fields.len], fields);
-    return .init(try self.queryPooled("HMGET", args_buf[0 .. 1 + fields.len]));
+    return .init(try self.startPooled(protocol.writeKeyCommand, .{ "HMGET", key, fields }));
 }
 
 // --- List commands ---
@@ -703,12 +701,7 @@ pub fn brpop(self: *Client, keys: []const []const u8, timeout: ?std.Io.Duration)
 }
 
 fn blockingPop(self: *Client, name: []const u8, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
-    if (keys.len > Connection.max_keys) return error.TooManyKeys;
-    var args_buf: [Connection.max_keys + 1][]const u8 = undefined;
-    var timeout_buf: [32]u8 = undefined;
-    @memcpy(args_buf[0..keys.len], keys);
-    args_buf[keys.len] = protocol.formatTimeout(&timeout_buf, timeout);
-    return .init(try self.queryPooled(name, args_buf[0 .. keys.len + 1]));
+    return .init(try self.startPooled(protocol.writeBlockingPop, .{ name, keys, timeout }));
 }
 
 pub fn blpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
@@ -974,33 +967,25 @@ pub fn zpopmax(self: *Client, key: []const u8, count: usize) !iterator.MemberSco
 /// See `Connection.scan`. Each page holds a pooled connection until
 /// `deinit`, and the next page may use another one.
 pub fn scan(self: *Client, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
-    var args_buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    return .init(try self.queryPooled("SCAN", protocol.scanArgs(&args_buf, &num_bufs, null, cursor, opts)));
+    return .init(try self.startPooled(protocol.writeScan, .{ "SCAN", null, cursor, opts }));
 }
 
 /// See `Connection.hscan`. Each page holds a pooled connection until
 /// `deinit`.
 pub fn hscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.FieldValueScanPage {
-    var args_buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    return .init(try self.queryPooled("HSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+    return .init(try self.startPooled(protocol.writeScan, .{ "HSCAN", key, cursor, opts }));
 }
 
 /// See `Connection.sscan`. Each page holds a pooled connection until
 /// `deinit`.
 pub fn sscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
-    var args_buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    return .init(try self.queryPooled("SSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+    return .init(try self.startPooled(protocol.writeScan, .{ "SSCAN", key, cursor, opts }));
 }
 
 /// See `Connection.zscan`. Each page holds a pooled connection until
 /// `deinit`.
 pub fn zscan(self: *Client, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.MemberScoreScanPage {
-    var args_buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    return .init(try self.queryPooled("ZSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+    return .init(try self.startPooled(protocol.writeScan, .{ "ZSCAN", key, cursor, opts }));
 }
 
 // --- Server commands ---
@@ -1195,25 +1180,28 @@ test "Client del" {
     try std.testing.expect(value == null);
 }
 
-test "Client del/exists with too many keys" {
-    var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
+test "Client commands with many keys" {
+    const gpa = std.testing.allocator;
+    var client = try Client.init(gpa, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
-    try client.ping();
 
-    // Create array with 65 keys (exceeds the limit of 64)
-    var keys: [65][]const u8 = undefined;
-    for (&keys, 0..) |*k, i| {
-        k.* = if (i == 0) "key0" else "key1";
+    // More arguments than fit in the write buffer at once.
+    var names: [1000][16]u8 = undefined;
+    var keys: [1000][]const u8 = undefined;
+    var pairs: [1000]KeyValue = undefined;
+    for (&names, &keys, &pairs, 0..) |*name, *key, *pair, i| {
+        key.* = try std.fmt.bufPrint(name, "client_many:{d}", .{i});
+        pair.* = .{ .key = key.*, .value = "x" };
     }
-
-    // Should return TooManyKeys error
-    const del_result = client.del(&keys);
-    try std.testing.expectError(error.TooManyKeys, del_result);
-
-    const exists_result = client.exists(&keys);
-    try std.testing.expectError(error.TooManyKeys, exists_result);
-
-    // Nothing was sent, so the connection went back to the pool.
+    _ = try client.del(&keys);
+    try client.mset(&pairs);
+    try std.testing.expectEqual(1000, try client.exists(&keys));
+    {
+        var values = try client.mget(&keys);
+        defer values.deinit();
+        try std.testing.expectEqual(1000, values.remaining());
+    }
+    try std.testing.expectEqual(1000, try client.del(&keys));
     try std.testing.expect(client.pool.stats().idle > 0);
 }
 

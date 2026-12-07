@@ -84,29 +84,122 @@ pub const Value = union(enum) {
 
 // --- Writing (Encoding) ---
 
+/// One command being written, as an array of `count` bulk strings. Each
+/// argument goes straight to the writer; nothing is flushed. Writing more or
+/// fewer arguments than `count` would put the connection out of step with
+/// the server, so it returns `error.WrongArgumentCount`, and the caller has
+/// to treat the connection as broken, like after a failed write.
+pub const Request = struct {
+    writer: *Writer,
+    remaining: usize,
+
+    pub const Error = Writer.Error || error{WrongArgumentCount};
+
+    pub fn begin(writer: *Writer, count: usize) Writer.Error!Request {
+        try writer.print("*{d}\r\n", .{count});
+        return .{ .writer = writer, .remaining = count };
+    }
+
+    pub fn arg(self: *Request, value: []const u8) Error!void {
+        if (self.remaining == 0) return error.WrongArgumentCount;
+        self.remaining -= 1;
+        try writeBulkString(self.writer, value);
+    }
+
+    pub fn args(self: *Request, values: []const []const u8) Error!void {
+        for (values) |value| try self.arg(value);
+    }
+
+    /// An integer, such as an index, a count or a cursor.
+    pub fn int(self: *Request, value: anytype) Error!void {
+        var buf: [40]u8 = undefined;
+        try self.arg(std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable);
+    }
+
+    pub fn float(self: *Request, value: f64) Error!void {
+        var buf: [32]u8 = undefined;
+        try self.arg(formatFloat(&buf, value));
+    }
+
+    /// The timeout of a blocking command; see `formatTimeout`.
+    pub fn timeout(self: *Request, value: ?std.Io.Duration) Error!void {
+        var buf: [32]u8 = undefined;
+        try self.arg(formatTimeout(&buf, value));
+    }
+
+    /// Check that all `count` arguments were written.
+    pub fn end(self: Request) error{WrongArgumentCount}!void {
+        if (self.remaining != 0) return error.WrongArgumentCount;
+    }
+};
+
 /// Write a command as an array of bulk strings, without flushing.
-pub fn writeCommand(writer: *Writer, args: []const []const u8) Writer.Error!void {
-    try writer.print("*{d}\r\n", .{args.len});
-    for (args) |arg| try writeBulkString(writer, arg);
+pub fn writeCommand(writer: *Writer, args: []const []const u8) Request.Error!void {
+    var req: Request = try .begin(writer, args.len);
+    try req.args(args);
+    try req.end();
 }
 
 /// Write a command given as its name and arguments, without flushing.
-pub fn writeNamedCommand(writer: *Writer, name: []const u8, args: []const []const u8) Writer.Error!void {
-    try writer.print("*{d}\r\n", .{1 + args.len});
-    try writeBulkString(writer, name);
-    for (args) |arg| try writeBulkString(writer, arg);
+pub fn writeNamedCommand(writer: *Writer, name: []const u8, args: []const []const u8) Request.Error!void {
+    var req: Request = try .begin(writer, 1 + args.len);
+    try req.arg(name);
+    try req.args(args);
+    try req.end();
 }
 
-/// Build the arguments of a command `name` followed by keys and values in
-/// `buf`.
-pub fn pairArgs(buf: [][]const u8, name: []const u8, pairs: []const KeyValue) error{TooManyKeys}![]const []const u8 {
-    if (1 + 2 * pairs.len > buf.len) return error.TooManyKeys;
-    buf[0] = name;
-    for (pairs, 0..) |pair, i| {
-        buf[1 + 2 * i] = pair.key;
-        buf[2 + 2 * i] = pair.value;
+/// Write a command `name` with a key followed by a list of items, such as
+/// LPUSH, HDEL or SADD.
+pub fn writeKeyCommand(writer: *Writer, name: []const u8, key: []const u8, items: []const []const u8) Request.Error!void {
+    var req: Request = try .begin(writer, 2 + items.len);
+    try req.arg(name);
+    try req.arg(key);
+    try req.args(items);
+    try req.end();
+}
+
+/// Write MSET or MSETNX.
+pub fn writePairs(writer: *Writer, name: []const u8, pairs: []const KeyValue) Request.Error!void {
+    var req: Request = try .begin(writer, 1 + 2 * pairs.len);
+    try req.arg(name);
+    for (pairs) |pair| {
+        try req.arg(pair.key);
+        try req.arg(pair.value);
     }
-    return buf[0 .. 1 + 2 * pairs.len];
+    try req.end();
+}
+
+/// Write HSET with any number of fields.
+pub fn writeHset(writer: *Writer, key: []const u8, fields: []const FieldValue) Request.Error!void {
+    var req: Request = try .begin(writer, 2 + 2 * fields.len);
+    try req.arg("HSET");
+    try req.arg(key);
+    for (fields) |fv| {
+        try req.arg(fv.field);
+        try req.arg(fv.value);
+    }
+    try req.end();
+}
+
+/// Write ZADD.
+pub fn writeZadd(writer: *Writer, key: []const u8, members: []const MemberScore) Request.Error!void {
+    var req: Request = try .begin(writer, 2 + 2 * members.len);
+    try req.arg("ZADD");
+    try req.arg(key);
+    for (members) |m| {
+        try req.float(m.score);
+        try req.arg(m.member);
+    }
+    try req.end();
+}
+
+/// Write BLPOP or BRPOP.
+pub fn writeBlockingPop(writer: *Writer, name: []const u8, keys: []const []const u8, timeout: ?std.Io.Duration) Request.Error!void {
+    var req: Request = try .begin(writer, 2 + keys.len);
+    try req.arg(name);
+    try req.args(keys);
+    try req.timeout(timeout);
+    try req.end();
 }
 
 /// When a key set by SET or read by GETEX expires.
@@ -125,50 +218,47 @@ pub const Expiry = union(enum) {
     at: std.Io.Timestamp,
 };
 
-/// Build the arguments of SET in `buf`, followed by `extra` options such as
-/// NX or GET.
-pub fn setArgs(buf: *[7][]const u8, num_buf: *[32]u8, key: []const u8, value: []const u8, expiry: Expiry, extra: []const []const u8) []const []const u8 {
-    std.debug.assert(extra.len <= 2);
-    buf[0..3].* = .{ "SET", key, value };
-    var len: usize = 3;
+/// Write SET, followed by `extra` options such as NX or GET.
+pub fn writeSet(writer: *Writer, key: []const u8, value: []const u8, expiry: Expiry, extra: []const []const u8) Request.Error!void {
+    const expiry_len: usize = switch (expiry) {
+        .none => 0,
+        .keep_ttl => 1,
+        .in, .at => 2,
+    };
+    var req: Request = try .begin(writer, 3 + expiry_len + extra.len);
+    try req.args(&.{ "SET", key, value });
     switch (expiry) {
         .none => {},
-        .keep_ttl => {
-            buf[len] = "KEEPTTL";
-            len += 1;
-        },
-        .in => |duration| {
-            buf[len..][0..2].* = expiryArgs(num_buf, "EX", "PX", duration.nanoseconds);
-            len += 2;
-        },
-        .at => |timestamp| {
-            buf[len..][0..2].* = atArgs(num_buf, timestamp);
-            len += 2;
-        },
+        .keep_ttl => try req.arg("KEEPTTL"),
+        .in => |duration| try writeExpiry(&req, "EX", "PX", duration.nanoseconds),
+        .at => |timestamp| try writeAt(&req, timestamp),
     }
-    @memcpy(buf[len..][0..extra.len], extra);
-    return buf[0 .. len + extra.len];
+    try req.args(extra);
+    try req.end();
 }
 
-/// Build the arguments of GETEX after its name in `buf`.
-pub fn getexArgs(buf: *[3][]const u8, num_buf: *[32]u8, key: []const u8, expiry: Expiry) []const []const u8 {
-    buf[0] = key;
+/// Write GETEX.
+pub fn writeGetex(writer: *Writer, key: []const u8, expiry: Expiry) Request.Error!void {
+    const expiry_len: usize = switch (expiry) {
+        .none => 1,
+        .keep_ttl => 0,
+        .in, .at => 2,
+    };
+    var req: Request = try .begin(writer, 2 + expiry_len);
+    try req.args(&.{ "GETEX", key });
     switch (expiry) {
-        .none => {
-            buf[1] = "PERSIST";
-            return buf[0..2];
-        },
-        .keep_ttl => return buf[0..1],
-        .in => |duration| buf[1..3].* = expiryArgs(num_buf, "EX", "PX", duration.nanoseconds),
-        .at => |timestamp| buf[1..3].* = atArgs(num_buf, timestamp),
+        .none => try req.arg("PERSIST"),
+        .keep_ttl => {},
+        .in => |duration| try writeExpiry(&req, "EX", "PX", duration.nanoseconds),
+        .at => |timestamp| try writeAt(&req, timestamp),
     }
-    return buf[0..3];
+    try req.end();
 }
 
 /// EXAT or PXAT. Redis rejects times at or before the epoch, so those are
 /// sent as the earliest time it accepts, which also deletes the key.
-fn atArgs(buf: *[32]u8, timestamp: std.Io.Timestamp) [2][]const u8 {
-    return expiryArgs(buf, "EXAT", "PXAT", @max(timestamp.nanoseconds, 1));
+fn writeAt(req: *Request, timestamp: std.Io.Timestamp) Request.Error!void {
+    try writeExpiry(req, "EXAT", "PXAT", @max(timestamp.nanoseconds, 1));
 }
 
 /// Options of COPY.
@@ -205,12 +295,13 @@ pub const InsertPosition = enum {
 
 /// The option and value of a time in nanoseconds: whole seconds if exact,
 /// otherwise milliseconds rounded up.
-fn expiryArgs(buf: *[32]u8, seconds_name: []const u8, ms_name: []const u8, ns: i96) [2][]const u8 {
+fn writeExpiry(req: *Request, seconds_name: []const u8, ms_name: []const u8, ns: i96) Request.Error!void {
     if (@mod(ns, std.time.ns_per_s) == 0) {
-        return .{ seconds_name, std.fmt.bufPrint(buf, "{d}", .{@divExact(ns, std.time.ns_per_s)}) catch unreachable };
+        try req.arg(seconds_name);
+        return req.int(@divExact(ns, std.time.ns_per_s));
     }
-    const ms = @divFloor(ns, std.time.ns_per_ms) + @intFromBool(@mod(ns, std.time.ns_per_ms) != 0);
-    return .{ ms_name, std.fmt.bufPrint(buf, "{d}", .{ms}) catch unreachable };
+    try req.arg(ms_name);
+    try req.int(@divFloor(ns, std.time.ns_per_ms) + @intFromBool(@mod(ns, std.time.ns_per_ms) != 0));
 }
 
 /// Options of the SCAN family.
@@ -221,25 +312,20 @@ pub const ScanOpts = struct {
     count: ?usize = null,
 };
 
-/// Build the arguments of a SCAN-family command after its name, in `buf`:
-/// the key (except for SCAN), the cursor and the options.
-pub fn scanArgs(buf: *[6][]const u8, num_bufs: *[2][20]u8, key: ?[]const u8, cursor: u64, opts: ScanOpts) []const []const u8 {
-    var len: usize = 0;
-    if (key) |k| {
-        buf[len] = k;
-        len += 1;
+/// Write a SCAN-family command `name`: the key (except for SCAN), the
+/// cursor and the options.
+pub fn writeScan(writer: *Writer, name: []const u8, key: ?[]const u8, cursor: u64, opts: ScanOpts) Request.Error!void {
+    const count = 2 + @as(usize, @intFromBool(key != null)) + @as(usize, if (opts.match != null) 2 else 0) + @as(usize, if (opts.count != null) 2 else 0);
+    var req: Request = try .begin(writer, count);
+    try req.arg(name);
+    if (key) |k| try req.arg(k);
+    try req.int(cursor);
+    if (opts.match) |pattern| try req.args(&.{ "MATCH", pattern });
+    if (opts.count) |n| {
+        try req.arg("COUNT");
+        try req.int(n);
     }
-    buf[len] = formatInt(&num_bufs[0], cursor);
-    len += 1;
-    if (opts.match) |pattern| {
-        buf[len..][0..2].* = .{ "MATCH", pattern };
-        len += 2;
-    }
-    if (opts.count) |count| {
-        buf[len..][0..2].* = .{ "COUNT", formatInt(&num_bufs[1], count) };
-        len += 2;
-    }
-    return buf[0..len];
+    try req.end();
 }
 
 /// Format an integer argument into `buf`.
@@ -344,19 +430,6 @@ pub fn parseFloat(s: []const u8) Reply.Error!f64 {
     return x;
 }
 
-/// Build the arguments of ZADD in `buf`, formatting the scores into
-/// `score_bufs`.
-pub fn zaddArgs(buf: [][]const u8, score_bufs: [][32]u8, key: []const u8, members: []const MemberScore) error{TooManyKeys}![]const []const u8 {
-    if (2 + 2 * members.len > buf.len or members.len > score_bufs.len) return error.TooManyKeys;
-    buf[0] = "ZADD";
-    buf[1] = key;
-    for (members, 0..) |m, i| {
-        buf[2 + 2 * i] = formatFloat(&score_bufs[i], m.score);
-        buf[3 + 2 * i] = m.member;
-    }
-    return buf[0 .. 2 + 2 * members.len];
-}
-
 /// A key and a value, both borrowed until the next call on `reply`, or null
 /// for nil. BLPOP and BRPOP reply with these.
 pub fn readKeyValue(reply: *Reply) Reply.Error!?KeyValue {
@@ -404,6 +477,70 @@ test "writeCommand" {
     try std.testing.expectEqualStrings("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", writer.buffered());
 }
 
+test "a wrong argument count is an error" {
+    var buf: [64]u8 = undefined;
+    var writer: Writer = .fixed(&buf);
+    var req: Request = try .begin(&writer, 1);
+    try req.arg("PING");
+    try std.testing.expectError(error.WrongArgumentCount, req.arg("extra"));
+    req = try .begin(&writer, 2);
+    try req.arg("PING");
+    try std.testing.expectError(error.WrongArgumentCount, req.end());
+}
+
+/// Check that `writeFn(writer, args...)` writes the command `expected`.
+fn expectCommand(expected: []const []const u8, comptime writeFn: anytype, args: anytype) !void {
+    var expected_buf: [256]u8 = undefined;
+    var expected_writer: Writer = .fixed(&expected_buf);
+    try writeCommand(&expected_writer, expected);
+    var actual_buf: [256]u8 = undefined;
+    var actual_writer: Writer = .fixed(&actual_buf);
+    try @call(.auto, writeFn, .{&actual_writer} ++ args);
+    try std.testing.expectEqualStrings(expected_writer.buffered(), actual_writer.buffered());
+}
+
+test "writeSet" {
+    const no: []const []const u8 = &.{};
+    try expectCommand(&.{ "SET", "k", "v" }, writeSet, .{ "k", "v", Expiry.none, no });
+    try expectCommand(&.{ "SET", "k", "v", "KEEPTTL", "NX" }, writeSet, .{ "k", "v", Expiry.keep_ttl, &.{"NX"} });
+    try expectCommand(&.{ "SET", "k", "v", "EX", "60" }, writeSet, .{ "k", "v", Expiry{ .in = .fromSeconds(60) }, no });
+    try expectCommand(&.{ "SET", "k", "v", "PX", "1500" }, writeSet, .{ "k", "v", Expiry{ .in = .fromMilliseconds(1500) }, no });
+    try expectCommand(&.{ "SET", "k", "v", "PX", "1" }, writeSet, .{ "k", "v", Expiry{ .in = .fromNanoseconds(1) }, no });
+    try expectCommand(&.{ "SET", "k", "v", "PX", "-1" }, writeSet, .{ "k", "v", Expiry{ .in = .fromNanoseconds(-1_500_000) }, no });
+    try expectCommand(&.{ "SET", "k", "v", "EXAT", "1700000000" }, writeSet, .{ "k", "v", Expiry{ .at = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s) }, no });
+    try expectCommand(&.{ "SET", "k", "v", "PXAT", "1" }, writeSet, .{ "k", "v", Expiry{ .at = .zero }, no });
+    try expectCommand(&.{ "SET", "k", "v", "PXAT", "1" }, writeSet, .{ "k", "v", Expiry{ .at = .fromNanoseconds(-1_500_000) }, no });
+    try expectCommand(
+        &.{ "SET", "k", "v", "PXAT", "39614081257132168796772", "XX", "GET" },
+        writeSet,
+        .{ "k", "v", Expiry{ .at = .fromNanoseconds(std.math.maxInt(i96)) }, &.{ "XX", "GET" } },
+    );
+}
+
+test "writeScan" {
+    try expectCommand(&.{ "SCAN", "0" }, writeScan, .{ "SCAN", null, 0, ScanOpts{} });
+    try expectCommand(
+        &.{ "HSCAN", "k", "18446744073709551615", "MATCH", "a*", "COUNT", "100" },
+        writeScan,
+        .{ "HSCAN", "k", std.math.maxInt(u64), ScanOpts{ .match = "a*", .count = 100 } },
+    );
+}
+
+test "writeGetex" {
+    try expectCommand(&.{ "GETEX", "k", "PERSIST" }, writeGetex, .{ "k", Expiry.none });
+    try expectCommand(&.{ "GETEX", "k" }, writeGetex, .{ "k", Expiry.keep_ttl });
+    try expectCommand(&.{ "GETEX", "k", "PX", "1500" }, writeGetex, .{ "k", Expiry{ .in = .fromMilliseconds(1500) } });
+    try expectCommand(&.{ "GETEX", "k", "PXAT", "1" }, writeGetex, .{ "k", Expiry{ .at = .zero } });
+}
+
+test "writers of commands with lists" {
+    try expectCommand(&.{ "LPUSH", "k", "a", "b" }, writeKeyCommand, .{ "LPUSH", "k", &.{ "a", "b" } });
+    try expectCommand(&.{ "MSET", "a", "1", "b", "2" }, writePairs, .{ "MSET", &[_]KeyValue{ .{ .key = "a", .value = "1" }, .{ .key = "b", .value = "2" } } });
+    try expectCommand(&.{ "HSET", "h", "f", "v" }, writeHset, .{ "h", &[_]FieldValue{.{ .field = "f", .value = "v" }} });
+    try expectCommand(&.{ "ZADD", "z", "1.5e0", "m" }, writeZadd, .{ "z", &[_]MemberScore{.{ .member = "m", .score = 1.5 }} });
+    try expectCommand(&.{ "BLPOP", "a", "b", "0" }, writeBlockingPop, .{ "BLPOP", &.{ "a", "b" }, null });
+}
+
 test "readOkOrNil" {
     var reader: std.Io.Reader = .fixed("+OK\r\n$-1\r\n+QUEUED\r\n");
     var reply = Reply.init(&reader);
@@ -412,61 +549,6 @@ test "readOkOrNil" {
     try std.testing.expect(!try readOkOrNil(&reply));
     reply = Reply.init(&reader);
     try std.testing.expectError(error.UnexpectedType, readOkOrNil(&reply));
-}
-
-test "setArgs" {
-    var buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    const check = struct {
-        fn check(expected: []const []const u8, actual: []const []const u8) !void {
-            try std.testing.expectEqual(expected.len, actual.len);
-            for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
-        }
-    }.check;
-    try check(&.{ "SET", "k", "v" }, setArgs(&buf, &num_buf, "k", "v", .none, &.{}));
-    try check(&.{ "SET", "k", "v", "KEEPTTL", "NX" }, setArgs(&buf, &num_buf, "k", "v", .keep_ttl, &.{"NX"}));
-    try check(&.{ "SET", "k", "v", "EX", "60" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromSeconds(60) }, &.{}));
-    try check(&.{ "SET", "k", "v", "PX", "1500" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromMilliseconds(1500) }, &.{}));
-    try check(&.{ "SET", "k", "v", "PX", "1" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromNanoseconds(1) }, &.{}));
-    try check(&.{ "SET", "k", "v", "PX", "-1" }, setArgs(&buf, &num_buf, "k", "v", .{ .in = .fromNanoseconds(-1_500_000) }, &.{}));
-    try check(&.{ "SET", "k", "v", "EXAT", "1700000000" }, setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s) }, &.{}));
-    try check(&.{ "SET", "k", "v", "PXAT", "1" }, setArgs(&buf, &num_buf, "k", "v", .{ .at = .zero }, &.{}));
-    try check(&.{ "SET", "k", "v", "PXAT", "1" }, setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(-1_500_000) }, &.{}));
-    try check(
-        &.{ "SET", "k", "v", "PXAT", "39614081257132168796772", "XX", "GET" },
-        setArgs(&buf, &num_buf, "k", "v", .{ .at = .fromNanoseconds(std.math.maxInt(i96)) }, &.{ "XX", "GET" }),
-    );
-}
-
-test "scanArgs" {
-    var buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    const check = struct {
-        fn check(expected: []const []const u8, actual: []const []const u8) !void {
-            try std.testing.expectEqual(expected.len, actual.len);
-            for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
-        }
-    }.check;
-    try check(&.{"0"}, scanArgs(&buf, &num_bufs, null, 0, .{}));
-    try check(
-        &.{ "k", "18446744073709551615", "MATCH", "a*", "COUNT", "100" },
-        scanArgs(&buf, &num_bufs, "k", std.math.maxInt(u64), .{ .match = "a*", .count = 100 }),
-    );
-}
-
-test "getexArgs" {
-    var buf: [3][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    const check = struct {
-        fn check(expected: []const []const u8, actual: []const []const u8) !void {
-            try std.testing.expectEqual(expected.len, actual.len);
-            for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
-        }
-    }.check;
-    try check(&.{ "k", "PERSIST" }, getexArgs(&buf, &num_buf, "k", .none));
-    try check(&.{"k"}, getexArgs(&buf, &num_buf, "k", .keep_ttl));
-    try check(&.{ "k", "PX", "1500" }, getexArgs(&buf, &num_buf, "k", .{ .in = .fromMilliseconds(1500) }));
-    try check(&.{ "k", "PXAT", "1" }, getexArgs(&buf, &num_buf, "k", .{ .at = .zero }));
 }
 
 test "formatFloat" {

@@ -12,8 +12,6 @@ const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 
 const Connection = @This();
 
-pub const max_keys = 64;
-
 /// The smallest `Options.read_buffer_size`. Status and error lines, such as
 /// the reply to a rejected AUTH, have to fit in the read buffer.
 pub const min_read_buffer_size = 256;
@@ -182,7 +180,7 @@ const Tls = struct {
     }
 };
 
-pub const Error = Reply.Error || std.Io.Writer.Error || stream_io.Writer.Error || ztls.Connection.Writer.Error || error{ConnectionBroken};
+pub const Error = Reply.Error || protocol.Request.Error || stream_io.Writer.Error || ztls.Connection.Writer.Error || error{ConnectionBroken};
 
 /// Connect to a Redis server. `host` is an IP address, such as `127.0.0.1`,
 /// `::1` or `fe80::1%eth0` (IPv6 without brackets), or a host name to look up.
@@ -340,9 +338,7 @@ pub fn query(self: *Connection, name: []const u8, args: []const []const u8) !Rep
     for (multi_reply_commands) |command_name| {
         if (std.ascii.eqlIgnoreCase(name, command_name)) return error.UnsupportedCommand;
     }
-    try self.begin();
-    protocol.writeNamedCommand(self.writer(), name, args) catch |err| return self.writeFailed(err);
-    return self.send();
+    return self.sendWith(protocol.writeNamedCommand, .{ name, args });
 }
 
 /// Commands after which the server sends more than one reply, or keeps
@@ -360,8 +356,18 @@ fn begin(self: *Connection) error{ConnectionBroken}!void {
     if (self.broken) return error.ConnectionBroken;
 }
 
-/// Flush the written command and return a cursor over its reply.
-fn send(self: *Connection) Error!Reply {
+/// Send a command given as a list of arguments and return a cursor over its
+/// reply.
+fn send(self: *Connection, args: []const []const u8) Error!Reply {
+    return self.sendWith(protocol.writeCommand, .{args});
+}
+
+/// Send a command written by `writeFn(writer, write_args...)`, such as
+/// `protocol.writeSet`, and return a cursor over its reply. Any error while
+/// writing breaks the connection, since part of the command may be sent.
+pub fn sendWith(self: *Connection, comptime writeFn: anytype, write_args: anytype) Error!Reply {
+    try self.begin();
+    @call(.auto, writeFn, .{self.writer()} ++ write_args) catch |err| return self.writeFailed(err);
     self.writer().flush() catch |err| return self.writeFailed(err);
     return self.openReply();
 }
@@ -377,21 +383,26 @@ pub fn openReply(self: *Connection) Reply {
 /// Mark the connection broken after a failed write, which may have sent
 /// part of a command, and return the connection's own error (used by
 /// `Pipeline`).
-pub fn writeFailed(self: *Connection, err: std.Io.Writer.Error) Error {
+pub fn writeFailed(self: *Connection, err: protocol.Request.Error) Error {
     self.broken = true;
     // Queued pipeline commands won't get their replies read.
     self.pipelined = 0;
     return switch (err) {
         error.WriteFailed => self.writeError() orelse error.WriteFailed,
+        error.WrongArgumentCount => error.WrongArgumentCount,
     };
 }
 
-/// Send a command and read its reply with `readFn(reply, extra...)`. The
-/// rest of the reply is skipped, also after an error.
+/// Send a command given as a list of arguments and read its reply with
+/// `readFn(reply, extra...)`. The rest of the reply is skipped, also after
+/// an error.
 fn command(self: *Connection, args: []const []const u8, comptime readFn: anytype, extra: anytype) !Payload(@TypeOf(readFn)) {
-    try self.begin();
-    protocol.writeCommand(self.writer(), args) catch |err| return self.writeFailed(err);
-    var r = try self.send();
+    return self.commandWith(protocol.writeCommand, .{args}, readFn, extra);
+}
+
+/// Like `command`, for a command written by `writeFn(writer, write_args...)`.
+fn commandWith(self: *Connection, comptime writeFn: anytype, write_args: anytype, comptime readFn: anytype, extra: anytype) !Payload(@TypeOf(readFn)) {
+    var r = try self.sendWith(writeFn, write_args);
     defer r.deinit();
     return @call(.auto, readFn, .{&r} ++ extra);
 }
@@ -408,7 +419,7 @@ fn Payload(comptime F: type) type {
 /// The result holds the connection until `deinit`. A value that doesn't fit
 /// in the read buffer returns `error.ValueTooLarge`; use `getAlloc` for it.
 pub fn get(self: *Connection, key: []const u8) !BorrowedString {
-    return .init(try self.query("GET", &.{key}));
+    return .init(try self.send(&.{ "GET", key }));
 }
 
 /// GET key - Get the value of a key, copied into memory from `allocator`
@@ -426,25 +437,19 @@ pub fn getBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
 
 /// SET key value - Set the string value of a key
 pub fn set(self: *Connection, key: []const u8, value: []const u8, expiry: Expiry) !void {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    try self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{}), protocol.readOk, .{});
+    try self.commandWith(protocol.writeSet, .{ key, value, expiry, &.{} }, protocol.readOk, .{});
 }
 
 /// SET key value NX - Set the value of a key, only if it doesn't exist.
 /// Returns false if it does, and then nothing is set.
 pub fn setnx(self: *Connection, key: []const u8, value: []const u8, expiry: Expiry) !bool {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    return self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"NX"}), protocol.readOkOrNil, .{});
+    return self.commandWith(protocol.writeSet, .{ key, value, expiry, &.{"NX"} }, protocol.readOkOrNil, .{});
 }
 
 /// SET key value XX - Set the value of a key, only if it exists. Returns
 /// false if it doesn't, and then nothing is set.
 pub fn setxx(self: *Connection, key: []const u8, value: []const u8, expiry: Expiry) !bool {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    return self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"XX"}), protocol.readOkOrNil, .{});
+    return self.commandWith(protocol.writeSet, .{ key, value, expiry, &.{"XX"} }, protocol.readOkOrNil, .{});
 }
 
 /// SET key value GET - Set the value of a key and return the old value,
@@ -454,27 +459,20 @@ pub fn setxx(self: *Connection, key: []const u8, value: []const u8, expiry: Expi
 /// replaced before it's read, so one larger than the read buffer
 /// (`ValueTooLarge`) is lost. Use `setgetAlloc` for values that may not fit.
 pub fn setget(self: *Connection, key: []const u8, value: []const u8, expiry: Expiry) !BorrowedString {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    const args = protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"});
-    return .init(try self.query("SET", args[1..]));
+    return .init(try self.sendWith(protocol.writeSet, .{ key, value, expiry, &.{"GET"} }));
 }
 
 /// SET key value GET - Set the value of a key and return the old value,
 /// copied into memory from `allocator`. If the allocation fails, the old
 /// value is lost.
 pub fn setgetAlloc(self: *Connection, allocator: Allocator, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    return self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"}), protocol.readBulkAlloc, .{allocator});
+    return self.commandWith(protocol.writeSet, .{ key, value, expiry, &.{"GET"} }, protocol.readBulkAlloc, .{allocator});
 }
 
 /// SET key value GET - Set the value of a key and return the old value,
 /// copied into `buf`. An old value that doesn't fit in `buf` is lost.
 pub fn setgetBuf(self: *Connection, buf: []u8, key: []const u8, value: []const u8, expiry: Expiry) !?[]u8 {
-    var args_buf: [7][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    return self.command(protocol.setArgs(&args_buf, &num_buf, key, value, expiry, &.{"GET"}), protocol.readBulkBuf, .{buf});
+    return self.commandWith(protocol.writeSet, .{ key, value, expiry, &.{"GET"} }, protocol.readBulkBuf, .{buf});
 }
 
 /// MGET key [key ...] - Iterate over the values of keys, null for a
@@ -482,22 +480,18 @@ pub fn setgetBuf(self: *Connection, buf: []u8, key: []const u8, value: []const u
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn mget(self: *Connection, keys: []const []const u8) !iterator.NullableStringIterator {
-    return .init(try self.query("MGET", keys));
+    return .init(try self.sendWith(protocol.writeNamedCommand, .{ "MGET", keys }));
 }
 
 /// MSET key value [key value ...] - Set the values of keys
 pub fn mset(self: *Connection, pairs: []const KeyValue) !void {
-    var args_buf: [1 + 2 * max_keys][]const u8 = undefined;
-    const args = try protocol.pairArgs(&args_buf, "MSET", pairs);
-    try self.command(args, protocol.readOk, .{});
+    try self.commandWith(protocol.writePairs, .{ "MSET", pairs }, protocol.readOk, .{});
 }
 
 /// MSETNX key value [key value ...] - Set the values of keys, only if none
 /// of them exists. Returns false if any did, and then nothing is set.
 pub fn msetnx(self: *Connection, pairs: []const KeyValue) !bool {
-    var args_buf: [1 + 2 * max_keys][]const u8 = undefined;
-    const args = try protocol.pairArgs(&args_buf, "MSETNX", pairs);
-    return try self.command(args, Reply.readInteger, .{}) == 1;
+    return try self.commandWith(protocol.writePairs, .{ "MSETNX", pairs }, Reply.readInteger, .{}) == 1;
 }
 
 /// APPEND key value - Append a value to a key, returns the new length
@@ -517,7 +511,7 @@ pub fn strlen(self: *Connection, key: []const u8) !i64 {
 /// before the value is read, so a value larger than the read buffer
 /// (`ValueTooLarge`) is lost. Use `getdelAlloc` for values that may not fit.
 pub fn getdel(self: *Connection, key: []const u8) !BorrowedString {
-    return .init(try self.query("GETDEL", &.{key}));
+    return .init(try self.send(&.{ "GETDEL", key }));
 }
 
 /// GETDEL key - Get the value of a key and delete it, copied into memory
@@ -545,28 +539,18 @@ pub fn incrbyfloat(self: *Connection, key: []const u8, delta: f64) !f64 {
 ///
 /// The result holds the connection until `deinit`.
 pub fn getex(self: *Connection, key: []const u8, expiry: Expiry) !BorrowedString {
-    var args_buf: [3][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    return .init(try self.query("GETEX", protocol.getexArgs(&args_buf, &num_buf, key, expiry)));
+    return .init(try self.sendWith(protocol.writeGetex, .{ key, expiry }));
 }
 
 /// GETEX key - Get the value of a key and set its expiry, copied into
 /// memory from `allocator`
 pub fn getexAlloc(self: *Connection, allocator: Allocator, key: []const u8, expiry: Expiry) !?[]u8 {
-    var args_buf: [4][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    args_buf[0] = "GETEX";
-    const args = protocol.getexArgs(args_buf[1..4], &num_buf, key, expiry);
-    return self.command(args_buf[0 .. 1 + args.len], protocol.readBulkAlloc, .{allocator});
+    return self.commandWith(protocol.writeGetex, .{ key, expiry }, protocol.readBulkAlloc, .{allocator});
 }
 
 /// GETEX key - Get the value of a key and set its expiry, copied into `buf`
 pub fn getexBuf(self: *Connection, buf: []u8, key: []const u8, expiry: Expiry) !?[]u8 {
-    var args_buf: [4][]const u8 = undefined;
-    var num_buf: [32]u8 = undefined;
-    args_buf[0] = "GETEX";
-    const args = protocol.getexArgs(args_buf[1..4], &num_buf, key, expiry);
-    return self.command(args_buf[0 .. 1 + args.len], protocol.readBulkBuf, .{buf});
+    return self.commandWith(protocol.writeGetex, .{ key, expiry }, protocol.readBulkBuf, .{buf});
 }
 
 /// GETRANGE key start end - Get the bytes of a value from `start` to `end`,
@@ -577,7 +561,7 @@ pub fn getexBuf(self: *Connection, buf: []u8, key: []const u8, expiry: Expiry) !
 pub fn getrange(self: *Connection, key: []const u8, start: i64, end: i64) !BorrowedString {
     var start_buf: [20]u8 = undefined;
     var end_buf: [20]u8 = undefined;
-    return .init(try self.query("GETRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }));
+    return .init(try self.send(&.{ "GETRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }));
 }
 
 /// GETRANGE key start end - Get part of a value, copied into memory from
@@ -615,11 +599,7 @@ pub fn unlink(self: *Connection, keys: []const []const u8) !i64 {
 
 /// A command whose arguments are a list of keys, returning an integer.
 fn keysCommand(self: *Connection, name: []const u8, keys: []const []const u8) !i64 {
-    if (keys.len > max_keys) return error.TooManyKeys;
-    var args_buf: [max_keys + 1][]const u8 = undefined;
-    args_buf[0] = name;
-    @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    return self.command(args_buf[0 .. 1 + keys.len], Reply.readInteger, .{});
+    return self.commandWith(protocol.writeNamedCommand, .{ name, keys }, Reply.readInteger, .{});
 }
 
 /// INCR key - Increment the integer value of a key by one
@@ -733,7 +713,7 @@ pub fn keyType(self: *Connection, key: []const u8) !KeyType {
 /// The result holds the connection until `deinit`. A value that doesn't fit
 /// in the read buffer returns `error.ValueTooLarge`; use `hgetAlloc` for it.
 pub fn hget(self: *Connection, key: []const u8, field: []const u8) !BorrowedString {
-    return .init(try self.query("HGET", &.{ key, field }));
+    return .init(try self.send(&.{ "HGET", key, field }));
 }
 
 /// HGET key field - Get the value of a hash field, copied into memory from
@@ -757,25 +737,12 @@ pub fn hset(self: *Connection, key: []const u8, field: []const u8, value: []cons
 
 /// HSET key field value [field value ...] - Set multiple hash fields
 pub fn hmset(self: *Connection, key: []const u8, fields: []const FieldValue) !i64 {
-    if (fields.len > max_keys) return error.TooManyKeys;
-    var args_buf: [2 + max_keys * 2][]const u8 = undefined;
-    args_buf[0] = "HSET";
-    args_buf[1] = key;
-    for (fields, 0..) |fv, i| {
-        args_buf[2 + i * 2] = fv.field;
-        args_buf[2 + i * 2 + 1] = fv.value;
-    }
-    return self.command(args_buf[0 .. 2 + fields.len * 2], Reply.readInteger, .{});
+    return self.commandWith(protocol.writeHset, .{ key, fields }, Reply.readInteger, .{});
 }
 
 /// HDEL key field [field ...] - Delete one or more hash fields
 pub fn hdel(self: *Connection, key: []const u8, fields: []const []const u8) !i64 {
-    if (fields.len > max_keys) return error.TooManyKeys;
-    var args_buf: [max_keys + 2][]const u8 = undefined;
-    args_buf[0] = "HDEL";
-    args_buf[1] = key;
-    @memcpy(args_buf[2 .. 2 + fields.len], fields);
-    return self.command(args_buf[0 .. 2 + fields.len], Reply.readInteger, .{});
+    return self.keyListCommand("HDEL", key, fields);
 }
 
 /// HEXISTS key field - Determine if a hash field exists
@@ -813,21 +780,21 @@ pub fn hsetnx(self: *Connection, key: []const u8, field: []const u8, value: []co
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn hgetall(self: *Connection, key: []const u8) !iterator.FieldValueIterator {
-    return .init(try self.query("HGETALL", &.{key}));
+    return .init(try self.send(&.{ "HGETALL", key }));
 }
 
 /// HKEYS key - Iterate over the field names of a hash
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn hkeys(self: *Connection, key: []const u8) !iterator.StringIterator {
-    return .init(try self.query("HKEYS", &.{key}));
+    return .init(try self.send(&.{ "HKEYS", key }));
 }
 
 /// HVALS key - Iterate over the values of a hash
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn hvals(self: *Connection, key: []const u8) !iterator.StringIterator {
-    return .init(try self.query("HVALS", &.{key}));
+    return .init(try self.send(&.{ "HVALS", key }));
 }
 
 /// HMGET key field [field ...] - Iterate over the values of hash fields,
@@ -835,11 +802,7 @@ pub fn hvals(self: *Connection, key: []const u8) !iterator.StringIterator {
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn hmget(self: *Connection, key: []const u8, fields: []const []const u8) !iterator.NullableStringIterator {
-    if (fields.len > max_keys) return error.TooManyKeys;
-    var args_buf: [max_keys + 1][]const u8 = undefined;
-    args_buf[0] = key;
-    @memcpy(args_buf[1 .. 1 + fields.len], fields);
-    return .init(try self.query("HMGET", args_buf[0 .. 1 + fields.len]));
+    return .init(try self.sendWith(protocol.writeKeyCommand, .{ "HMGET", key, fields }));
 }
 
 // --- List commands ---
@@ -859,12 +822,7 @@ pub fn rpush(self: *Connection, key: []const u8, elements: []const []const u8) !
 /// A command whose arguments are a key and a list of items, returning an
 /// integer.
 fn keyListCommand(self: *Connection, name: []const u8, key: []const u8, items: []const []const u8) !i64 {
-    if (items.len > max_keys) return error.TooManyKeys;
-    var args_buf: [max_keys + 2][]const u8 = undefined;
-    args_buf[0] = name;
-    args_buf[1] = key;
-    @memcpy(args_buf[2 .. 2 + items.len], items);
-    return self.command(args_buf[0 .. 2 + items.len], Reply.readInteger, .{});
+    return self.commandWith(protocol.writeKeyCommand, .{ name, key, items }, Reply.readInteger, .{});
 }
 
 /// LPOP key - Remove and return the first element of a list, borrowed from
@@ -876,7 +834,7 @@ fn keyListCommand(self: *Connection, name: []const u8, key: []const u8, items: [
 /// broken connection. Use `lpopAlloc` if elements can be larger than the
 /// read buffer.
 pub fn lpop(self: *Connection, key: []const u8) !BorrowedString {
-    return .init(try self.query("LPOP", &.{key}));
+    return .init(try self.send(&.{ "LPOP", key }));
 }
 
 /// LPOP key - Remove and return the first element of a list, copied into
@@ -897,7 +855,7 @@ pub fn lpopBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
 /// RPOP key - Remove and return the last element of a list, borrowed from
 /// the read buffer; see `lpop`
 pub fn rpop(self: *Connection, key: []const u8) !BorrowedString {
-    return .init(try self.query("RPOP", &.{key}));
+    return .init(try self.send(&.{ "RPOP", key }));
 }
 
 /// RPOP key - Remove and return the last element of a list, copied into
@@ -919,14 +877,14 @@ pub fn rpopBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
 /// removed even if they aren't read.
 pub fn lpopCount(self: *Connection, key: []const u8, count: usize) !iterator.StringIterator {
     var count_buf: [20]u8 = undefined;
-    return .init(try self.query("LPOP", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return .init(try self.send(&.{ "LPOP", key, protocol.formatInt(&count_buf, count) }));
 }
 
 /// RPOP key count - Remove and iterate over up to `count` elements from the
 /// end of a list; see `lpopCount`
 pub fn rpopCount(self: *Connection, key: []const u8, count: usize) !iterator.StringIterator {
     var count_buf: [20]u8 = undefined;
-    return .init(try self.query("RPOP", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return .init(try self.send(&.{ "RPOP", key, protocol.formatInt(&count_buf, count) }));
 }
 
 /// BLPOP key [key ...] timeout - Remove and return the first element of the
@@ -951,12 +909,7 @@ pub fn brpop(self: *Connection, keys: []const []const u8, timeout: ?std.Io.Durat
 }
 
 fn blockingPop(self: *Connection, name: []const u8, keys: []const []const u8, timeout: ?std.Io.Duration) !BorrowedKeyValue {
-    if (keys.len > max_keys) return error.TooManyKeys;
-    var args_buf: [max_keys + 1][]const u8 = undefined;
-    var timeout_buf: [32]u8 = undefined;
-    @memcpy(args_buf[0..keys.len], keys);
-    args_buf[keys.len] = protocol.formatTimeout(&timeout_buf, timeout);
-    return .init(try self.query(name, args_buf[0 .. keys.len + 1]));
+    return .init(try self.sendWith(protocol.writeBlockingPop, .{ name, keys, timeout }));
 }
 
 /// BLPOP key [key ...] timeout - Like `blpop`, but the key and the element
@@ -972,13 +925,7 @@ pub fn brpopAlloc(self: *Connection, allocator: Allocator, keys: []const []const
 }
 
 fn blockingPopAlloc(self: *Connection, name: []const u8, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
-    if (keys.len > max_keys) return error.TooManyKeys;
-    var args_buf: [max_keys + 2][]const u8 = undefined;
-    var timeout_buf: [32]u8 = undefined;
-    args_buf[0] = name;
-    @memcpy(args_buf[1 .. 1 + keys.len], keys);
-    args_buf[1 + keys.len] = protocol.formatTimeout(&timeout_buf, timeout);
-    return self.command(args_buf[0 .. keys.len + 2], protocol.readKeyValueAlloc, .{allocator});
+    return self.commandWith(protocol.writeBlockingPop, .{ name, keys, timeout }, protocol.readKeyValueAlloc, .{allocator});
 }
 
 /// LMOVE source destination LEFT|RIGHT LEFT|RIGHT - Move an element from
@@ -988,7 +935,7 @@ fn blockingPopAlloc(self: *Connection, name: []const u8, allocator: Allocator, k
 /// The result holds the connection until `deinit`. An element that can't
 /// be read is still moved.
 pub fn lmove(self: *Connection, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd) !BorrowedString {
-    return .init(try self.query("LMOVE", &.{ source, destination, from.arg(), to.arg() }));
+    return .init(try self.send(&.{ "LMOVE", source, destination, from.arg(), to.arg() }));
 }
 
 /// LMOVE - Like `lmove`, with the element copied into memory from
@@ -1007,7 +954,7 @@ pub fn lmoveBuf(self: *Connection, buf: []u8, source: []const u8, destination: [
 /// it's null. Returns null on timeout. See `blpop` about timeouts.
 pub fn blmove(self: *Connection, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !BorrowedString {
     var timeout_buf: [32]u8 = undefined;
-    return .init(try self.query("BLMOVE", &.{ source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) }));
+    return .init(try self.send(&.{ "BLMOVE", source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) }));
 }
 
 /// BLMOVE - Like `blmove`, with the element copied into memory from
@@ -1042,7 +989,7 @@ pub fn llen(self: *Connection, key: []const u8) !i64 {
 pub fn lrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
-    return .init(try self.query("LRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+    return .init(try self.send(&.{ "LRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
 }
 
 /// LINDEX key index - Get an element of a list by its index, borrowed from
@@ -1051,7 +998,7 @@ pub fn lrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterat
 /// The result holds the connection until `deinit`.
 pub fn lindex(self: *Connection, key: []const u8, index: i64) !BorrowedString {
     var index_buf: [20]u8 = undefined;
-    return .init(try self.query("LINDEX", &.{ key, protocol.formatInt(&index_buf, index) }));
+    return .init(try self.send(&.{ "LINDEX", key, protocol.formatInt(&index_buf, index) }));
 }
 
 /// LINDEX key index - Get an element of a list, copied into memory from
@@ -1116,7 +1063,7 @@ pub fn sismember(self: *Connection, key: []const u8, member: []const u8) !bool {
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn smembers(self: *Connection, key: []const u8) !iterator.StringIterator {
-    return .init(try self.query("SMEMBERS", &.{key}));
+    return .init(try self.send(&.{ "SMEMBERS", key }));
 }
 
 /// SINTER key [key ...] - Iterate over the members of the intersection of
@@ -1124,14 +1071,14 @@ pub fn smembers(self: *Connection, key: []const u8) !iterator.StringIterator {
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn sinter(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
-    return .init(try self.query("SINTER", keys));
+    return .init(try self.sendWith(protocol.writeNamedCommand, .{ "SINTER", keys }));
 }
 
 /// SUNION key [key ...] - Iterate over the members of the union of sets
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn sunion(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
-    return .init(try self.query("SUNION", keys));
+    return .init(try self.sendWith(protocol.writeNamedCommand, .{ "SUNION", keys }));
 }
 
 /// SDIFF key [key ...] - Iterate over the members of the first set that
@@ -1139,7 +1086,7 @@ pub fn sunion(self: *Connection, keys: []const []const u8) !iterator.StringItera
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn sdiff(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
-    return .init(try self.query("SDIFF", keys));
+    return .init(try self.sendWith(protocol.writeNamedCommand, .{ "SDIFF", keys }));
 }
 
 /// SMOVE source destination member - Move a member from one set to another.
@@ -1153,7 +1100,7 @@ pub fn smove(self: *Connection, source: []const u8, destination: []const u8, mem
 ///
 /// The result holds the connection until `deinit`.
 pub fn srandmember(self: *Connection, key: []const u8) !BorrowedString {
-    return .init(try self.query("SRANDMEMBER", &.{key}));
+    return .init(try self.send(&.{ "SRANDMEMBER", key }));
 }
 
 /// SRANDMEMBER key - Get a random member of a set, copied into memory from
@@ -1174,7 +1121,7 @@ pub fn srandmemberBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
 /// The iterator holds the connection until `deinit`.
 pub fn srandmemberCount(self: *Connection, key: []const u8, count: i64) !iterator.StringIterator {
     var count_buf: [20]u8 = undefined;
-    return .init(try self.query("SRANDMEMBER", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return .init(try self.send(&.{ "SRANDMEMBER", key, protocol.formatInt(&count_buf, count) }));
 }
 
 /// SPOP key - Remove and return a random member of a set, borrowed from the
@@ -1183,7 +1130,7 @@ pub fn srandmemberCount(self: *Connection, key: []const u8, count: i64) !iterato
 /// The result holds the connection until `deinit`. Like `lpop`, the member
 /// is removed before it's read, so one that can't be read is lost.
 pub fn spop(self: *Connection, key: []const u8) !BorrowedString {
-    return .init(try self.query("SPOP", &.{key}));
+    return .init(try self.send(&.{ "SPOP", key }));
 }
 
 /// SPOP key - Remove and return a random member of a set, copied into
@@ -1203,9 +1150,7 @@ pub fn spopBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
 /// ZADD key score member [score member ...] - Add members to a sorted set,
 /// or update their scores. Returns how many were new.
 pub fn zadd(self: *Connection, key: []const u8, members: []const MemberScore) !i64 {
-    var args_buf: [2 + 2 * max_keys][]const u8 = undefined;
-    var score_bufs: [max_keys][32]u8 = undefined;
-    return self.command(try protocol.zaddArgs(&args_buf, &score_bufs, key, members), Reply.readInteger, .{});
+    return self.commandWith(protocol.writeZadd, .{ key, members }, Reply.readInteger, .{});
 }
 
 /// ZREM key member [member ...] - Remove members from a sorted set, returns
@@ -1260,28 +1205,28 @@ pub fn zrevrank(self: *Connection, key: []const u8, member: []const u8) !?i64 {
 pub fn zrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
-    return .init(try self.query("ZRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+    return .init(try self.send(&.{ "ZRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
 }
 
 /// ZRANGE key start stop WITHSCORES - Like `zrange`, with the scores
 pub fn zrangeWithScores(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
-    return .init(try self.query("ZRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+    return .init(try self.send(&.{ "ZRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
 }
 
 /// ZREVRANGE key start stop - Like `zrange`, ordered from the highest score
 pub fn zrevrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.StringIterator {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
-    return .init(try self.query("ZREVRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
+    return .init(try self.send(&.{ "ZREVRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
 }
 
 /// ZREVRANGE key start stop WITHSCORES - Like `zrevrange`, with the scores
 pub fn zrevrangeWithScores(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
-    return .init(try self.query("ZREVRANGE", &.{ key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+    return .init(try self.send(&.{ "ZREVRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
 }
 
 /// ZRANGEBYSCORE key min max - Iterate over the members with a score
@@ -1291,7 +1236,7 @@ pub fn zrevrangeWithScores(self: *Connection, key: []const u8, start: i64, stop:
 pub fn zrangebyscore(self: *Connection, key: []const u8, min: f64, max: f64) !iterator.StringIterator {
     var min_buf: [32]u8 = undefined;
     var max_buf: [32]u8 = undefined;
-    return .init(try self.query("ZRANGEBYSCORE", &.{ key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max) }));
+    return .init(try self.send(&.{ "ZRANGEBYSCORE", key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max) }));
 }
 
 /// ZRANGEBYSCORE key min max WITHSCORES - Like `zrangebyscore`, with the
@@ -1299,7 +1244,7 @@ pub fn zrangebyscore(self: *Connection, key: []const u8, min: f64, max: f64) !it
 pub fn zrangebyscoreWithScores(self: *Connection, key: []const u8, min: f64, max: f64) !iterator.MemberScoreIterator {
     var min_buf: [32]u8 = undefined;
     var max_buf: [32]u8 = undefined;
-    return .init(try self.query("ZRANGEBYSCORE", &.{ key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max), "WITHSCORES" }));
+    return .init(try self.send(&.{ "ZRANGEBYSCORE", key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max), "WITHSCORES" }));
 }
 
 /// ZPOPMIN key count - Remove and iterate over up to `count` members with
@@ -1310,14 +1255,14 @@ pub fn zrangebyscoreWithScores(self: *Connection, key: []const u8, min: f64, max
 /// lost.
 pub fn zpopmin(self: *Connection, key: []const u8, count: usize) !iterator.MemberScoreIterator {
     var count_buf: [20]u8 = undefined;
-    return .init(try self.query("ZPOPMIN", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return .init(try self.send(&.{ "ZPOPMIN", key, protocol.formatInt(&count_buf, count) }));
 }
 
 /// ZPOPMAX key count - Remove and iterate over up to `count` members with
 /// the highest scores. See `zpopmin`.
 pub fn zpopmax(self: *Connection, key: []const u8, count: usize) !iterator.MemberScoreIterator {
     var count_buf: [20]u8 = undefined;
-    return .init(try self.query("ZPOPMAX", &.{ key, protocol.formatInt(&count_buf, count) }));
+    return .init(try self.send(&.{ "ZPOPMAX", key, protocol.formatInt(&count_buf, count) }));
 }
 
 // --- Scan commands ---
@@ -1328,33 +1273,25 @@ pub fn zpopmax(self: *Connection, key: []const u8, count: usize) !iterator.Membe
 ///
 /// The page holds the connection until `deinit`.
 pub fn scan(self: *Connection, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
-    var args_buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    return .init(try self.query("SCAN", protocol.scanArgs(&args_buf, &num_bufs, null, cursor, opts)));
+    return .init(try self.sendWith(protocol.writeScan, .{ "SCAN", null, cursor, opts }));
 }
 
 /// HSCAN key cursor [MATCH pattern] [COUNT count] - Iterate over one page of the fields and values of a
 /// hash. See `scan`.
 pub fn hscan(self: *Connection, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.FieldValueScanPage {
-    var args_buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    return .init(try self.query("HSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+    return .init(try self.sendWith(protocol.writeScan, .{ "HSCAN", key, cursor, opts }));
 }
 
 /// SSCAN key cursor [MATCH pattern] [COUNT count] - Iterate over one page of the members of a set. See
 /// `scan`.
 pub fn sscan(self: *Connection, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.StringScanPage {
-    var args_buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    return .init(try self.query("SSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+    return .init(try self.sendWith(protocol.writeScan, .{ "SSCAN", key, cursor, opts }));
 }
 
 /// ZSCAN key cursor [MATCH pattern] [COUNT count] - Iterate over one page of the members and scores of a
 /// sorted set. See `scan`.
 pub fn zscan(self: *Connection, key: []const u8, cursor: u64, opts: ScanOpts) !iterator.MemberScoreScanPage {
-    var args_buf: [6][]const u8 = undefined;
-    var num_bufs: [2][20]u8 = undefined;
-    return .init(try self.query("ZSCAN", protocol.scanArgs(&args_buf, &num_bufs, key, cursor, opts)));
+    return .init(try self.sendWith(protocol.writeScan, .{ "ZSCAN", key, cursor, opts }));
 }
 
 // --- Server commands ---
@@ -1431,6 +1368,41 @@ test "auth" {
     try conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{});
     defer conn.close();
     try std.testing.expectError(error.RedisError, conn.ping());
+}
+
+test "commands with long lists" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+
+    var names: [200][8]u8 = undefined;
+    var items: [200][]const u8 = undefined;
+    var fields: [200]FieldValue = undefined;
+    var members: [200]MemberScore = undefined;
+    for (&names, &items, &fields, &members, 0..) |*name, *item, *field, *member, i| {
+        item.* = try std.fmt.bufPrint(name, "i{d}", .{i});
+        field.* = .{ .field = item.*, .value = "v" };
+        member.* = .{ .member = item.*, .score = @floatFromInt(i) };
+    }
+    _ = try conn.del(&.{ "long_hash", "long_list", "long_set", "long_zset" });
+
+    try std.testing.expectEqual(200, try conn.hmset("long_hash", &fields));
+    {
+        var values = try conn.hmget("long_hash", &items);
+        defer values.deinit();
+        try std.testing.expectEqual(200, values.remaining());
+    }
+    try std.testing.expectEqual(200, try conn.hdel("long_hash", &items));
+    try std.testing.expectEqual(200, try conn.lpush("long_list", &items));
+    try std.testing.expectEqual(200, try conn.sadd("long_set", &items));
+    try std.testing.expectEqual(200, try conn.zadd("long_zset", &members));
+    {
+        // The keys that don't exist are skipped.
+        var popped = try conn.blpop(&items ++ [_][]const u8{"long_list"}, .fromSeconds(1));
+        defer popped.deinit();
+        try std.testing.expectEqualStrings("long_list", popped.value.?.key);
+    }
+    _ = try conn.del(&.{ "long_list", "long_set", "long_zset" });
 }
 
 test "a read buffer below the minimum is rejected" {
