@@ -170,10 +170,11 @@ pub fn ResourcePool(comptime T: type, comptime Context: type) type {
                 for (stale[0..n], self.idle[self.idle_len - n .. self.idle_len]) |*item, entry| item.* = entry.item;
                 self.idle_len -= n;
                 self.mutex.unlock(io);
-                for (stale[0..n]) |item| self.context.close(item);
-                // Their slots are given up only once they are closed, so at
-                // most `max_size` are ever open.
-                self.dropSlots(n - 1);
+                // Keep the first one's slot, and give up each of the others
+                // as soon as it's closed, so that at most `max_size` are ever
+                // open, and a waiting task gets a slot without delay.
+                self.context.close(stale[0]);
+                for (stale[1..n]) |item| self.discard(item);
                 return self.openInSlot();
             }
 
@@ -281,16 +282,10 @@ pub fn ResourcePool(comptime T: type, comptime Context: type) type {
 
         /// Give up a slot in `open`, to the oldest waiting task if any.
         fn dropSlot(self: *Self) void {
-            self.dropSlots(1);
-        }
-
-        /// Give up `n` slots in `open`, to the oldest waiting tasks if any.
-        fn dropSlots(self: *Self, n: usize) void {
-            if (n == 0) return;
             const io = self.io;
             var wakes: std.DoublyLinkedList = .{};
             self.mutex.lockUncancelable(io);
-            for (0..n) |_| assert(self.give(.slot, &wakes) == null);
+            assert(self.give(.slot, &wakes) == null);
             self.mutex.unlock(io);
             wakeAll(io, &wakes);
         }
@@ -382,9 +377,9 @@ const TestContext = struct {
         const live = ctx.live.fetchAdd(1, .monotonic) + 1;
         _ = ctx.max_live.fetchMax(live, .monotonic);
         errdefer _ = ctx.live.fetchSub(1, .monotonic);
-        if (ctx.fail_opens.load(.monotonic) > 0) {
-            _ = ctx.fail_opens.fetchSub(1, .monotonic);
-            return error.OpenFailed;
+        var fails = ctx.fail_opens.load(.monotonic);
+        while (fails > 0) {
+            fails = ctx.fail_opens.cmpxchgWeak(fails, fails - 1, .monotonic, .monotonic) orelse return error.OpenFailed;
         }
         const item = try ctx.gpa.create(Item);
         item.* = .{ .id = ctx.next_id.fetchAdd(1, .monotonic) };
@@ -694,6 +689,8 @@ test "grants racing with timeouts and cancelations keep the count" {
         /// Waits without a timeout of its own, until canceled.
         fn victim(p: *ResourcePool(TestContext.Item, Ptr)) !void {
             while (true) {
+                // An uncontended acquire has no cancelation point.
+                try testing.io.checkCancel();
                 const item = p.acquire() catch |err| switch (err) {
                     error.PoolTimeout, error.OpenFailed => continue,
                     else => |e| return e,
