@@ -12,6 +12,10 @@ const Connection = @This();
 
 pub const max_keys = 64;
 
+/// The smallest `Options.read_buffer_size`. Status and error lines, such as
+/// the reply to a rejected AUTH, have to fit in the read buffer.
+pub const min_read_buffer_size = 256;
+
 pub const FieldValue = protocol.FieldValue;
 pub const MemberScore = protocol.MemberScore;
 pub const KeyValue = protocol.KeyValue;
@@ -39,6 +43,8 @@ pipelined: usize = 0,
 broken: bool = false,
 
 pub const Options = struct {
+    /// At least `min_read_buffer_size`, or `connect` returns
+    /// `error.ReadBufferTooSmall`.
     read_buffer_size: usize = 4096,
     write_buffer_size: usize = 4096,
     connect_timeout: std.Io.Timeout = .none,
@@ -57,6 +63,8 @@ pub const Options = struct {
 pub const Error = Reply.Error || std.Io.Writer.Error || std.Io.net.Stream.Writer.Error || error{ConnectionBroken};
 
 pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, port: u16, options: Options) !void {
+    if (options.read_buffer_size < min_read_buffer_size) return error.ReadBufferTooSmall;
+
     const stream = try (try std.Io.net.HostName.init(host)).connect(io, port, .{
         .mode = .stream,
         .timeout = options.connect_timeout,
@@ -1219,9 +1227,14 @@ test "auth" {
     try std.testing.expectError(error.RedisError, conn.ping());
 }
 
+test "a read buffer below the minimum is rejected" {
+    var conn: Connection = undefined;
+    try std.testing.expectError(error.ReadBufferTooSmall, conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{ .read_buffer_size = min_read_buffer_size - 1 }));
+}
+
 test "get borrows the value" {
     var conn: Connection = undefined;
-    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{ .read_buffer_size = 64 });
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{ .read_buffer_size = min_read_buffer_size });
     defer conn.close();
 
     try conn.set("borrowed_key", "borrowed", .none);
@@ -1238,7 +1251,7 @@ test "get borrows the value" {
     }
 
     // A value longer than the read buffer is skipped.
-    const big: []const u8 = &@as([100]u8, @splat('x'));
+    const big: []const u8 = &@as([1000]u8, @splat('x'));
     try conn.set("borrowed_big", big, .none);
     try std.testing.expectError(error.ValueTooLarge, conn.get("borrowed_big"));
     const owned = (try conn.getAlloc(std.testing.allocator, "borrowed_big")).?;
