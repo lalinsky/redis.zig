@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const Pipeline = @import("Pipeline.zig");
@@ -379,6 +380,32 @@ fn ioTimeout(duration: ?std.Io.Duration) std.Io.Timeout {
     const d = duration orelse return .none;
     return .{ .duration = .{ .raw = d, .clock = .awake } };
 }
+
+/// Whether the server may have closed the connection, or sent something
+/// that wasn't asked for, while it was idle. It peeks at the socket, without
+/// waiting or sending anything. Where that isn't supported, such as on
+/// Windows, it returns false.
+pub fn closedWhileIdle(self: *Connection) bool {
+    if (!can_peek) return false;
+    const posix = std.posix;
+    var byte: [1]u8 = undefined;
+    while (true) {
+        const rc = posix.system.recvfrom(self.stream.socket.handle, &byte, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT, null, null);
+        return switch (posix.errno(rc)) {
+            // Nothing to read, so nothing happened.
+            .AGAIN => false,
+            .INTR => continue,
+            // Either 0 bytes, the end of the stream, or bytes nobody asked
+            // for. Or an error, such as a reset.
+            else => true,
+        };
+    }
+}
+
+const can_peek = switch (builtin.os.tag) {
+    .linux, .illumos => true,
+    else => builtin.os.tag.isBSD(),
+};
 
 pub fn close(self: *Connection) void {
     if (self.tls) |t| {
