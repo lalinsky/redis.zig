@@ -68,7 +68,7 @@ fn queue(self: *Pipeline, args: []const []const u8, resp_type: ResponseType) !vo
     self.checkOwner();
     const count = self.pending_len;
     if (count >= max_commands) return error.TooManyCommands;
-    protocol.writeCommand(&self.conn.writer.interface, args) catch |err| {
+    protocol.writeCommand(self.conn.writer(), args) catch |err| {
         self.pending_len = 0;
         return self.conn.writeFailed(err);
     };
@@ -490,7 +490,7 @@ pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
     self.pending_len = 0;
     self.conn.pipelined = 0;
 
-    self.conn.writer.interface.flush() catch |err| return self.conn.writeFailed(err);
+    self.conn.writer().flush() catch |err| return self.conn.writeFailed(err);
 
     // Some commands may already have been sent while queueing, so the replies
     // are read (or skipped) even if there is nowhere to store them.

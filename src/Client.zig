@@ -12,6 +12,8 @@ const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 
 const log = std.log.scoped(.redis);
 
+const tls = @import("ztls");
+
 const Client = @This();
 
 /// The pool of connections a client runs its commands on.
@@ -62,6 +64,8 @@ io: std.Io,
 host: []const u8,
 port: u16,
 pool: Pool,
+/// Loaded from `Options.tls`, and shared by the pool's connections.
+tls_context: ?*Connection.TlsContext,
 retry_attempts: usize,
 retry_interval: std.Io.Duration,
 
@@ -105,6 +109,9 @@ pub const Options = struct {
     /// sent with a password. The client keeps a reference to `username` and `password`,
     /// so they have to stay valid until `deinit`.
     password: ?[]const u8 = null,
+    /// Connect over TLS. `init` loads the certificates once, and all
+    /// connections share them; see `Connection.TlsContext.Options`.
+    tls: ?Connection.TlsContext.Options = null,
     /// How many times a command is sent again on a new connection after its
     /// connection broke (an error while reading or writing, other than a
     /// cancelation). The command may already have run when the error
@@ -135,6 +142,18 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
     if (options.read_buffer_size < Connection.min_read_buffer_size) return error.ReadBufferTooSmall;
     if (options.max_size == 0) return error.InvalidPoolSize;
 
+    // The connector points to it, so it can't move with the client.
+    const tls_context: ?*Connection.TlsContext = if (options.tls) |tls_options| blk: {
+        const ctx = try gpa.create(Connection.TlsContext);
+        errdefer gpa.destroy(ctx);
+        ctx.* = try .init(gpa, io, tls_options);
+        break :blk ctx;
+    } else null;
+    errdefer if (tls_context) |ctx| {
+        ctx.deinit(gpa);
+        gpa.destroy(ctx);
+    };
+
     const connector: Connector = .{
         .gpa = gpa,
         .io = io,
@@ -147,6 +166,7 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
             .write_timeout = options.write_timeout,
             .username = options.username,
             .password = options.password,
+            .tls = tls_context,
         },
     };
 
@@ -161,6 +181,7 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
             .acquire_timeout = options.acquire_timeout,
             .max_idle_time = options.max_idle_time,
         }),
+        .tls_context = tls_context,
         .retry_attempts = options.retry_attempts,
         .retry_interval = options.retry_interval,
     };
@@ -168,6 +189,10 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
 
 pub fn deinit(self: *Client) void {
     self.pool.deinit();
+    if (self.tls_context) |ctx| {
+        ctx.deinit(self.gpa);
+        self.gpa.destroy(ctx);
+    }
 }
 
 pub fn pipeline(self: *Client) !Pipeline {
@@ -282,12 +307,14 @@ fn address(self: *const Client) Server {
 /// wait. A canceled task is never retried: `error.Canceled` is reported only
 /// once, so retrying would lose the cancelation. Neither is a rejected
 /// password, which would only be rejected again, nor a timeout waiting for
-/// a connection from the pool, which would only wait again.
+/// a connection from the pool, which would only wait again, nor a TLS error,
+/// such as a rejected certificate or an alert from the server.
 fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.Io.Cancelable!bool {
     switch (err) {
-        error.Canceled, error.AuthenticationFailed, error.PoolTimeout => return false,
+        error.Canceled, error.AuthenticationFailed, error.PoolTimeout, error.TlsNotEnabled => return false,
         else => {},
     }
+    if (isTlsError(err)) return false;
     if (attempts.* >= self.retry_attempts) return false;
     attempts.* += 1;
     log.debug("{f} {s} failed: {}, retry {d}/{d}", .{
@@ -990,6 +1017,18 @@ pub fn dbsize(self: *Client) !i64 {
     return self.withConnection(Connection.dbsize, .{});
 }
 
+/// Whether `err` is one of ztls's own errors, rather than the socket's, which
+/// a new connection would most likely get again.
+fn isTlsError(err: anyerror) bool {
+    inline for (@typeInfo(tls.Error).error_set.error_names.?) |name| {
+        const transport = comptime for ([_][]const u8{ "ReadFailed", "WriteFailed", "EndOfStream", "OutOfMemory", "Canceled" }) |t| {
+            if (std.mem.eql(u8, name, t)) break true;
+        } else false;
+        if (!transport and err == @field(anyerror, name)) return true;
+    }
+    return false;
+}
+
 // --- Tests ---
 
 test "Server format" {
@@ -1039,6 +1078,28 @@ test "Client connects to an IPv6 address" {
 }
 
 const testing = @import("testing.zig");
+
+test "Client over TLS" {
+    if (!tls.enabled) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectError(error.FileNotFound, Client.init(gpa, io, "localhost:26381", .{
+        .tls = .{ .ca = .{ .file = "testdata/tls/missing.pem" } },
+    }));
+
+    var client = try Client.init(gpa, io, "localhost:26381", .{ .tls = .{
+        .ca = .{ .file = "testdata/tls/ca.pem" },
+        .client_cert = .{ .cert_file = "testdata/tls/client.pem", .key_file = "testdata/tls/client-key.pem" },
+    } });
+    defer client.deinit();
+
+    try client.set("client_tls_key", "value", .none);
+    const value = (try client.getAlloc(gpa, "client_tls_key")).?;
+    defer gpa.free(value);
+    try std.testing.expectEqualStrings("value", value);
+    _ = try client.del(&.{"client_tls_key"});
+}
 
 test "Client get/set" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
@@ -1402,6 +1463,9 @@ test "a canceled operation, a rejected password or a pool timeout isn't retried"
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.AuthenticationFailed));
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.PoolTimeout));
+    try std.testing.expect(!try client.retry(&attempts, "acquire", error.TlsNotEnabled));
+    try std.testing.expect(!try client.retry(&attempts, "acquire", error.CertificateIssuerNotFound));
+    try std.testing.expect(!try client.retry(&attempts, "operation", error.TlsAlertCertificateRequired));
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(try client.retry(&attempts, "operation", error.ConnectionResetByPeer));
     try std.testing.expectEqual(1, attempts);

@@ -8,5 +8,10 @@
         "build.zig.zon",
         "src",
     },
-    .dependencies = .{},
+    .dependencies = .{
+        .ztls = .{
+            .url = "git+https://github.com/lalinsky/ztls?ref=v0.3.2#229981633e9cb010f9b5b6e7077413eb515a3b99",
+            .hash = "ztls-0.3.2-kXOuzs5sDAAnFLXacWU3TcyxNRZagRAs86ZV2OkFFN9s",
+        },
+    },
 }

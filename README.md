@@ -8,6 +8,7 @@ Requires Zig 0.17.
 
 - Async I/O via std.Io
 - Connection pooling with a limit, serving waiting tasks in order
+- TLS, with [ztls](https://github.com/lalinsky/ztls)
 - RESP2 protocol implementation, for Redis 6.2 and later (7.0 for `expiretime`)
 - String, key, hash, list, set and sorted set commands
 - Iterators and borrowed values that read replies without allocating
@@ -76,6 +77,68 @@ A rejected password or username returns `error.AuthenticationFailed`, which
 isn't retried. The client keeps references to `username` and `password`, so
 they have to stay valid until `deinit`. Without TLS, the password is sent in
 cleartext.
+
+### TLS
+
+TLS support isn't built by default, because it adds a C cryptography
+library to your build. To include it, pass `.tls` to the dependency in
+your `build.zig`:
+
+```zig
+const redis = b.dependency("redis", .{
+    .target = target,
+    .optimize = optimize,
+    .tls = .native, // or .libssl, see below
+});
+```
+
+Then connect with the `tls` option:
+
+```zig
+var client = try redis.Client.init(allocator, io, "redis.example.com:6379", .{
+    .tls = .{},
+});
+defer client.deinit();
+```
+
+The server's certificate is checked against the system's certificate
+authorities, and against the host, or `server_name` if set. For a server
+with a certificate from your own CA, give the CA's PEM file as
+`.ca = .{ .file = "ca.pem" }`.
+
+If the server asks for a client certificate, give it as `client_cert`.
+Redis servers with TLS enabled do by default; hosted services usually
+don't:
+
+```zig
+.tls = .{
+    .ca = .{ .file = "ca.pem" },
+    .client_cert = .{ .cert_file = "client.pem", .key_file = "client-key.pem" },
+},
+```
+
+The client loads the certificates once, in `init`. A `Connection` takes a
+`redis.TlsContext` instead, which you load once and share:
+
+```zig
+var ctx = try redis.TlsContext.init(allocator, io, .{ .ca = .{ .file = "ca.pem" } });
+defer ctx.deinit(allocator);
+
+var conn: redis.Connection = undefined;
+try conn.connect(allocator, io, "redis.example.com", 6379, .{ .tls = &ctx });
+defer conn.close();
+```
+
+`read_timeout`, not `connect_timeout`, limits the handshake.
+`insecure_skip_verify` turns the certificate check off, for tests only.
+
+In a build without TLS, the `tls` option fails with `error.TlsNotEnabled`,
+and `redis.tls.enabled` is false.
+
+TLS comes from [ztls](https://github.com/lalinsky/ztls), exported as
+`redis.tls`. Instead of `.native`, its own TLS implementation, you can
+pick `.libssl`, for servers that need older protocol versions or cipher
+suites; see ztls's README for the differences.
 
 ### Memory
 
@@ -371,12 +434,16 @@ const redis = b.dependency("redis", .{
 exe.root_module.addImport("redis", redis.module("redis"));
 ```
 
+To use TLS, see [TLS](#tls).
+
 ## Development
 
 Run tests:
 
 ```bash
 zig build test
+zig build test -Dtls=native
+zig build test -Dtls=libssl
 ```
 
 Run example:

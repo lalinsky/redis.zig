@@ -9,3 +9,10 @@ services:
     ports:
       - "26380:6379"
     command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "secret", "--user", "alice", "on", ">wonderland", "~*", "&*", "+@all"]
+  redis-tls:
+    image: redis:7-alpine
+    ports:
+      - "26381:6379"
+    volumes:
+      - ./testdata/tls:/tls:ro
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--port", "0", "--tls-port", "6379", "--tls-cert-file", "/tls/server.pem", "--tls-key-file", "/tls/server-key.pem", "--tls-ca-cert-file", "/tls/ca.pem", "--tls-auth-clients", "yes"]
