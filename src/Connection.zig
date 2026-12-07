@@ -90,8 +90,8 @@ pub const Options = struct {
     read_buffer_size: usize = 4096,
     write_buffer_size: usize = 4096,
     /// How long opening the connection may take, or null to wait as long as
-    /// it takes. It fails with `error.Timeout`. `Io.Threaded` doesn't
-    /// support it yet, and panics.
+    /// it takes. It fails with `error.Timeout`. Set it where the `Io`
+    /// supports it, such as zio; `Io.Threaded` doesn't yet, and panics.
     connect_timeout: ?std.Io.Duration = null,
     /// The longest each read from the server may wait, or null to wait
     /// forever. A read that runs out of time breaks the connection with
@@ -111,7 +111,9 @@ pub const Options = struct {
     username: ?[]const u8 = null,
     /// If set, the connection sends AUTH right after connecting. A rejected
     /// password or username, or a server without a password, is
-    /// `error.AuthenticationFailed`.
+    /// `error.AuthenticationFailed`. An error that says the server can't
+    /// take commands for now, such as too many clients, is
+    /// `error.RedisError`.
     password: ?[]const u8 = null,
     /// Connect over TLS, with what the context loaded. It has to stay valid
     /// until `connect` returns.
@@ -340,34 +342,16 @@ fn writeError(self: *const Connection) ?Error {
 }
 
 /// AUTH [username] password - Authenticate the connection. An error reply
-/// about the credentials is `error.AuthenticationFailed`. Others, such as a
-/// server with too many clients, are `error.RedisError`.
+/// is `error.AuthenticationFailed`, unless it says the server can't take
+/// commands for now, such as with too many clients (`error.RedisError`).
 fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
     const args: []const []const u8 = if (username) |user| &.{ "AUTH", user, password } else &.{ "AUTH", password };
     var r = try self.send(args);
     defer r.deinit();
     if (try r.peekError()) |message| {
-        if (isAuthError(message)) return error.AuthenticationFailed;
+        if (classifyErrorReply(message) == .none) return error.AuthenticationFailed;
     }
     try protocol.readOk(&r);
-}
-
-/// Whether an error reply to AUTH is about the credentials.
-fn isAuthError(message: []const u8) bool {
-    const prefixes = [_][]const u8{
-        "WRONGPASS",
-        "NOPERM",
-        "NOAUTH",
-        // A password sent to a server without one.
-        "ERR AUTH",
-        "ERR Client sent AUTH",
-        // Before Redis 6.
-        "ERR invalid password",
-    };
-    for (prefixes) |prefix| {
-        if (std.mem.startsWith(u8, message, prefix)) return true;
-    }
-    return false;
 }
 
 /// What an error reply says about sending the command again; see
@@ -430,18 +414,28 @@ pub fn query(self: *Connection, name: []const u8, args: []const []const u8) !Rep
     }
     // Their timeout is somewhere in the arguments, so wait as long as it
     // takes.
-    const wait: ?std.Io.Timeout = for (blocking_commands) |command_name| {
-        if (std.ascii.eqlIgnoreCase(name, command_name)) break .none;
-    } else null;
+    const wait: ?std.Io.Timeout = if (isBlocking(name, args)) .none else null;
     return self.sendWaiting(protocol.writeNamedCommand, .{ name, args }, wait);
 }
 
-/// Commands that can wait on the server for longer than `read_timeout`, so
-/// `query` waits for their reply as long as it takes.
-const blocking_commands = [_][]const u8{
-    "BLPOP",    "BRPOP",  "BLMOVE", "BRPOPLPUSH", "BLMPOP", "BZPOPMIN",
-    "BZPOPMAX", "BZMPOP", "XREAD",  "XREADGROUP", "WAIT",   "WAITAOF",
-};
+/// Whether a command can wait on the server for longer than
+/// `read_timeout`, so `query` waits for its reply as long as it takes.
+fn isBlocking(name: []const u8, args: []const []const u8) bool {
+    const blocking_commands = [_][]const u8{
+        "BLPOP",    "BRPOP",    "BLMOVE", "BRPOPLPUSH", "BLMPOP",
+        "BZPOPMIN", "BZPOPMAX", "BZMPOP", "WAIT",       "WAITAOF",
+    };
+    for (blocking_commands) |command_name| {
+        if (std.ascii.eqlIgnoreCase(name, command_name)) return true;
+    }
+    // XREAD and XREADGROUP block only with the BLOCK option.
+    if (std.ascii.eqlIgnoreCase(name, "XREAD") or std.ascii.eqlIgnoreCase(name, "XREADGROUP")) {
+        for (args) |arg| {
+            if (std.ascii.eqlIgnoreCase(arg, "BLOCK")) return true;
+        }
+    }
+    return false;
+}
 
 /// Commands after which the server sends more than one reply, or keeps
 /// sending, so a single `Reply` would leave data on the connection.
@@ -487,9 +481,10 @@ fn sendWaiting(self: *Connection, comptime writeFn: anytype, write_args: anytype
     errdefer reply.deinit();
     if (wait) |t| self.stream_reader.timeout = t;
     defer self.stream_reader.timeout = self.read_timeout;
-    const message = try reply.peekError();
+    _ = try reply.peekKind();
     self.phase = .reading;
     self.used = true;
+    const message = try reply.peekError();
     self.error_reply = if (message) |m| classifyErrorReply(m) else .none;
     return reply;
 }
@@ -1532,6 +1527,13 @@ test "commands with long lists" {
         try std.testing.expectEqualStrings("long_list", popped.value.?.key);
     }
     _ = try conn.del(&.{ "long_list", "long_set", "long_zset" });
+}
+
+test "isBlocking" {
+    try std.testing.expect(isBlocking("blpop", &.{ "k", "0" }));
+    try std.testing.expect(isBlocking("XREAD", &.{ "BLOCK", "0", "STREAMS", "s", "$" }));
+    try std.testing.expect(!isBlocking("XREAD", &.{ "STREAMS", "s", "0" }));
+    try std.testing.expect(!isBlocking("GET", &.{"k"}));
 }
 
 test "classifyErrorReply" {

@@ -406,10 +406,12 @@ time returns `error.Timeout` and closes the connection. Commands that run
 long on the server, such as KEYS or a slow script, need a longer
 `read_timeout`. Blocking commands such as `blpop` wait up to their own
 timeout plus 10 seconds instead, and `query` with a blocking command, such
-as BLPOP or XREAD, waits as long as it takes.
+as BLPOP or XREAD with BLOCK, waits as long as it takes.
 
-`connect_timeout` limits opening a connection. It's off by default, because
-`Io.Threaded` doesn't support it yet.
+Set `connect_timeout` where your `Io` supports it, such as zio, so that
+opening a connection to a server that doesn't answer fails instead of
+waiting. It's off by default, because `Io.Threaded` doesn't support it yet
+and panics.
 
 ### Errors and Retries
 
@@ -444,7 +446,8 @@ reply arrived, the server may have run it, and a retry runs it again. An
 INCR or an LPUSH then applies twice, and other commands report what the
 second run found: SETNX that the key wasn't set, DEL 0, RENAME that the key
 doesn't exist, and a pop loses the element the first run removed. Set
-`retry_attempts = 0` where that matters; it turns off all retries.
+`retry_attempts = 0` where that matters; it turns off all retries,
+including the replacement of idle connections.
 
 ### Server Commands
 

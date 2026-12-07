@@ -476,6 +476,7 @@ pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
             return err;
         };
         done += 1;
+        self.conn.used = true;
     }
     return results;
 }

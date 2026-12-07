@@ -121,7 +121,9 @@ pub const Options = struct {
     /// - The connection broke while the command was being written, or while
     ///   waiting for its reply. The server may have run the command before
     ///   the connection broke, so a retry can apply it twice, such as an
-    ///   INCR or an LPUSH. Set this to 0 if that is not acceptable.
+    ///   INCR or an LPUSH. Set this to 0 if that is not acceptable. A
+    ///   pooled connection that the server closed while it was idle is
+    ///   replaced without counting, unless this is 0.
     /// - The reply is an error that says the server can't run commands for
     ///   a while, such as LOADING, READONLY after a failover, or too many
     ///   clients.
@@ -293,7 +295,7 @@ fn run(self: *Client, comptime func: anytype, args: anytype) !ReturnType(func) {
             const blocking = conn.blocking;
             self.pool.discard(conn);
             if (!self.canResend(phase, blocking, err)) return err;
-            if (used and err != error.Timeout and retryable(err) and stale < self.pool.max_size) {
+            if (used and self.retry_attempts > 0 and isClosed(err) and stale < self.pool.max_size) {
                 log.debug("{f} idle connection failed: {}", .{ self.address(), err });
                 stale += 1;
                 continue;
@@ -385,8 +387,16 @@ fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.I
 fn retryable(err: anyerror) bool {
     return switch (err) {
         error.Canceled, error.AuthenticationFailed, error.PoolTimeout, error.TlsNotEnabled => false,
+        // A bug in the command, which would only happen again.
+        error.WrongArgumentCount => false,
         else => !isTlsError(err),
     };
+}
+
+/// Whether `err` says the server closed the connection, as it does with
+/// idle ones.
+fn isClosed(err: anyerror) bool {
+    return err == error.EndOfStream or err == error.ConnectionResetByPeer;
 }
 
 /// How long to wait before retry number `attempt`, counted from 1.
@@ -1129,8 +1139,10 @@ test "Client over TLS" {
 test "Client replaces a TLS connection the server closed while idle" {
     if (!tls.enabled) return error.SkipZigTest;
     const io = std.testing.io;
+    // A counted retry would wait for the backoff.
     var client = try Client.init(std.testing.allocator, io, "localhost:26381", .{
-        .retry_attempts = 0,
+        .retry_attempts = 1,
+        .min_retry_backoff = .fromSeconds(10),
         .tls = .{
             .ca = .{ .file = "testdata/tls/ca.pem" },
             .client_cert = .{ .cert_file = "testdata/tls/client.pem", .key_file = "testdata/tls/client-key.pem" },
@@ -1148,7 +1160,9 @@ test "Client replaces a TLS connection the server closed while idle" {
     } else |_| {};
     try client.ping();
     try io.sleep(.fromMilliseconds(2500), .awake);
+    const start = std.Io.Clock.awake.now(io);
     try client.ping();
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
 }
 
 test "Client get/set" {
@@ -1622,11 +1636,30 @@ test "an idle connection the server closed is replaced without counting a retry"
     defer serving.cancel(io) catch {};
 
     var buf: [32]u8 = undefined;
-    var client = try initFake(&server, &buf, .{ .retry_attempts = 0 });
+    // A counted retry would wait for the backoff.
+    var client = try initFake(&server, &buf, .{ .retry_attempts = 1, .min_retry_backoff = .fromSeconds(10) });
     defer client.deinit();
     try client.ping();
     try io.sleep(.fromMilliseconds(50), .awake);
+    const start = std.Io.Clock.awake.now(io);
     try client.ping();
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+}
+
+test "a long error line breaks the connection without a retry" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    const long_error = "-ERR " ++ @as([400]u8, @splat('x')) ++ "\r\n";
+    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{ "+PONG\r\n", long_error }, .hold });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    // A retry would wait for a reply that never comes.
+    var client = try initFake(&server, &buf, .{ .read_buffer_size = Connection.min_read_buffer_size });
+    defer client.deinit();
+    try client.ping();
+    try std.testing.expectError(error.StreamTooLong, client.ping());
 }
 
 test "too many clients while connecting is retried" {
