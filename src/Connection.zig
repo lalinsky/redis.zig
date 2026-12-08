@@ -643,6 +643,14 @@ pub fn mget(self: *Connection, keys: []const []const u8) !iterator.NullableStrin
     return .init(try self.sendWith(protocol.writeNamedCommand, .{ "MGET", keys }));
 }
 
+/// MGET key [key ...] - Like `mget`, with the items copied into a slice
+/// from `allocator`, best an arena.
+pub fn mgetAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8) ![]?[]u8 {
+    var it = try self.mget(keys);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// MSET key value [key value ...] - Set the values of keys
 pub fn mset(self: *Connection, pairs: []const KeyValue) !void {
     try self.commandWith(protocol.writePairs, .{ "MSET", pairs }, protocol.readOk, .{});
@@ -943,11 +951,27 @@ pub fn hgetall(self: *Connection, key: []const u8) !iterator.FieldValueIterator 
     return .init(try self.send(&.{ "HGETALL", key }));
 }
 
+/// HGETALL key - Like `hgetall`, with the items copied into a slice from
+/// `allocator`, best an arena.
+pub fn hgetallAlloc(self: *Connection, allocator: Allocator, key: []const u8) ![]FieldValue {
+    var it = try self.hgetall(key);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// HKEYS key - Iterate over the field names of a hash
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn hkeys(self: *Connection, key: []const u8) !iterator.StringIterator {
     return .init(try self.send(&.{ "HKEYS", key }));
+}
+
+/// HKEYS key - Like `hkeys`, with the items copied into a slice from
+/// `allocator`, best an arena.
+pub fn hkeysAlloc(self: *Connection, allocator: Allocator, key: []const u8) ![][]u8 {
+    var it = try self.hkeys(key);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 /// HVALS key - Iterate over the values of a hash
@@ -957,12 +981,28 @@ pub fn hvals(self: *Connection, key: []const u8) !iterator.StringIterator {
     return .init(try self.send(&.{ "HVALS", key }));
 }
 
+/// HVALS key - Like `hvals`, with the items copied into a slice from
+/// `allocator`, best an arena.
+pub fn hvalsAlloc(self: *Connection, allocator: Allocator, key: []const u8) ![][]u8 {
+    var it = try self.hvals(key);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// HMGET key field [field ...] - Iterate over the values of hash fields,
 /// null for a missing field
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn hmget(self: *Connection, key: []const u8, fields: []const []const u8) !iterator.NullableStringIterator {
     return .init(try self.sendWith(protocol.writeKeyCommand, .{ "HMGET", key, fields }));
+}
+
+/// HMGET key field [field ...] - Like `hmget`, with the items copied into a
+/// slice from `allocator`, best an arena.
+pub fn hmgetAlloc(self: *Connection, allocator: Allocator, key: []const u8, fields: []const []const u8) ![]?[]u8 {
+    var it = try self.hmget(key, fields);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 // --- List commands ---
@@ -1040,11 +1080,29 @@ pub fn lpopCount(self: *Connection, key: []const u8, count: usize) !iterator.Str
     return .init(try self.send(&.{ "LPOP", key, protocol.formatInt(&count_buf, count) }));
 }
 
+/// LPOP key count - Like `lpopCount`, with the items copied into a slice
+/// from `allocator`, best an arena. If the allocation fails, the popped
+/// items are lost.
+pub fn lpopCountAlloc(self: *Connection, allocator: Allocator, key: []const u8, count: usize) ![][]u8 {
+    var it = try self.lpopCount(key, count);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// RPOP key count - Remove and iterate over up to `count` elements from the
 /// end of a list; see `lpopCount`
 pub fn rpopCount(self: *Connection, key: []const u8, count: usize) !iterator.StringIterator {
     var count_buf: [20]u8 = undefined;
     return .init(try self.send(&.{ "RPOP", key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// RPOP key count - Like `rpopCount`, with the items copied into a slice
+/// from `allocator`, best an arena. If the allocation fails, the popped
+/// items are lost.
+pub fn rpopCountAlloc(self: *Connection, allocator: Allocator, key: []const u8, count: usize) ![][]u8 {
+    var it = try self.rpopCount(key, count);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 /// BLPOP key [key ...] timeout - Remove and return the first element of the
@@ -1180,6 +1238,14 @@ pub fn lrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterat
     return .init(try self.send(&.{ "LRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
 }
 
+/// LRANGE key start stop - Like `lrange`, with the items copied into a
+/// slice from `allocator`, best an arena.
+pub fn lrangeAlloc(self: *Connection, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![][]u8 {
+    var it = try self.lrange(key, start, stop);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// LINDEX key index - Get an element of a list by its index, borrowed from
 /// the read buffer, null if out of range
 ///
@@ -1254,12 +1320,28 @@ pub fn smembers(self: *Connection, key: []const u8) !iterator.StringIterator {
     return .init(try self.send(&.{ "SMEMBERS", key }));
 }
 
+/// SMEMBERS key - Like `smembers`, with the items copied into a slice from
+/// `allocator`, best an arena.
+pub fn smembersAlloc(self: *Connection, allocator: Allocator, key: []const u8) ![][]u8 {
+    var it = try self.smembers(key);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// SINTER key [key ...] - Iterate over the members of the intersection of
 /// sets
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn sinter(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
     return .init(try self.sendWith(protocol.writeNamedCommand, .{ "SINTER", keys }));
+}
+
+/// SINTER key [key ...] - Like `sinter`, with the items copied into a slice
+/// from `allocator`, best an arena.
+pub fn sinterAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8) ![][]u8 {
+    var it = try self.sinter(keys);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 /// SUNION key [key ...] - Iterate over the members of the union of sets
@@ -1269,12 +1351,28 @@ pub fn sunion(self: *Connection, keys: []const []const u8) !iterator.StringItera
     return .init(try self.sendWith(protocol.writeNamedCommand, .{ "SUNION", keys }));
 }
 
+/// SUNION key [key ...] - Like `sunion`, with the items copied into a slice
+/// from `allocator`, best an arena.
+pub fn sunionAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8) ![][]u8 {
+    var it = try self.sunion(keys);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// SDIFF key [key ...] - Iterate over the members of the first set that
 /// aren't in the others
 ///
 /// The iterator holds the connection until `deinit`.
 pub fn sdiff(self: *Connection, keys: []const []const u8) !iterator.StringIterator {
     return .init(try self.sendWith(protocol.writeNamedCommand, .{ "SDIFF", keys }));
+}
+
+/// SDIFF key [key ...] - Like `sdiff`, with the items copied into a slice
+/// from `allocator`, best an arena.
+pub fn sdiffAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8) ![][]u8 {
+    var it = try self.sdiff(keys);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 /// SMOVE source destination member - Move a member from one set to another.
@@ -1310,6 +1408,14 @@ pub fn srandmemberBuf(self: *Connection, buf: []u8, key: []const u8) !?[]u8 {
 pub fn srandmemberCount(self: *Connection, key: []const u8, count: i64) !iterator.StringIterator {
     var count_buf: [20]u8 = undefined;
     return .init(try self.send(&.{ "SRANDMEMBER", key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// SRANDMEMBER key count - Like `srandmemberCount`, with the items copied
+/// into a slice from `allocator`, best an arena.
+pub fn srandmemberCountAlloc(self: *Connection, allocator: Allocator, key: []const u8, count: i64) ![][]u8 {
+    var it = try self.srandmemberCount(key, count);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 /// SPOP key - Remove and return a random member of a set, borrowed from the
@@ -1396,11 +1502,27 @@ pub fn zrange(self: *Connection, key: []const u8, start: i64, stop: i64) !iterat
     return .init(try self.send(&.{ "ZRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
 }
 
+/// ZRANGE key start stop - Like `zrange`, with the items copied into a
+/// slice from `allocator`, best an arena.
+pub fn zrangeAlloc(self: *Connection, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![][]u8 {
+    var it = try self.zrange(key, start, stop);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// ZRANGE key start stop WITHSCORES - Like `zrange`, with the scores
 pub fn zrangeWithScores(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
     return .init(try self.send(&.{ "ZRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+}
+
+/// ZRANGE key start stop WITHSCORES - Like `zrangeWithScores`, with the
+/// items copied into a slice from `allocator`, best an arena.
+pub fn zrangeWithScoresAlloc(self: *Connection, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![]MemberScore {
+    var it = try self.zrangeWithScores(key, start, stop);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 /// ZREVRANGE key start stop - Like `zrange`, ordered from the highest score
@@ -1410,11 +1532,27 @@ pub fn zrevrange(self: *Connection, key: []const u8, start: i64, stop: i64) !ite
     return .init(try self.send(&.{ "ZREVRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }));
 }
 
+/// ZREVRANGE key start stop - Like `zrevrange`, with the items copied into
+/// a slice from `allocator`, best an arena.
+pub fn zrevrangeAlloc(self: *Connection, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![][]u8 {
+    var it = try self.zrevrange(key, start, stop);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// ZREVRANGE key start stop WITHSCORES - Like `zrevrange`, with the scores
 pub fn zrevrangeWithScores(self: *Connection, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
     return .init(try self.send(&.{ "ZREVRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop), "WITHSCORES" }));
+}
+
+/// ZREVRANGE key start stop WITHSCORES - Like `zrevrangeWithScores`, with
+/// the items copied into a slice from `allocator`, best an arena.
+pub fn zrevrangeWithScoresAlloc(self: *Connection, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![]MemberScore {
+    var it = try self.zrevrangeWithScores(key, start, stop);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 /// ZRANGEBYSCORE key min max - Iterate over the members with a score
@@ -1427,12 +1565,28 @@ pub fn zrangebyscore(self: *Connection, key: []const u8, min: f64, max: f64) !it
     return .init(try self.send(&.{ "ZRANGEBYSCORE", key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max) }));
 }
 
+/// ZRANGEBYSCORE key min max - Like `zrangebyscore`, with the items copied
+/// into a slice from `allocator`, best an arena.
+pub fn zrangebyscoreAlloc(self: *Connection, allocator: Allocator, key: []const u8, min: f64, max: f64) ![][]u8 {
+    var it = try self.zrangebyscore(key, min, max);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// ZRANGEBYSCORE key min max WITHSCORES - Like `zrangebyscore`, with the
 /// scores
 pub fn zrangebyscoreWithScores(self: *Connection, key: []const u8, min: f64, max: f64) !iterator.MemberScoreIterator {
     var min_buf: [32]u8 = undefined;
     var max_buf: [32]u8 = undefined;
     return .init(try self.send(&.{ "ZRANGEBYSCORE", key, protocol.formatFloat(&min_buf, min), protocol.formatFloat(&max_buf, max), "WITHSCORES" }));
+}
+
+/// ZRANGEBYSCORE key min max WITHSCORES - Like `zrangebyscoreWithScores`,
+/// with the items copied into a slice from `allocator`, best an arena.
+pub fn zrangebyscoreWithScoresAlloc(self: *Connection, allocator: Allocator, key: []const u8, min: f64, max: f64) ![]MemberScore {
+    var it = try self.zrangebyscoreWithScores(key, min, max);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 /// ZPOPMIN key count - Remove and iterate over up to `count` members with
@@ -1446,11 +1600,29 @@ pub fn zpopmin(self: *Connection, key: []const u8, count: usize) !iterator.Membe
     return .init(try self.send(&.{ "ZPOPMIN", key, protocol.formatInt(&count_buf, count) }));
 }
 
+/// ZPOPMIN key count - Like `zpopmin`, with the items copied into a slice
+/// from `allocator`, best an arena. If the allocation fails, the popped
+/// items are lost.
+pub fn zpopminAlloc(self: *Connection, allocator: Allocator, key: []const u8, count: usize) ![]MemberScore {
+    var it = try self.zpopmin(key, count);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
+}
+
 /// ZPOPMAX key count - Remove and iterate over up to `count` members with
 /// the highest scores. See `zpopmin`.
 pub fn zpopmax(self: *Connection, key: []const u8, count: usize) !iterator.MemberScoreIterator {
     var count_buf: [20]u8 = undefined;
     return .init(try self.send(&.{ "ZPOPMAX", key, protocol.formatInt(&count_buf, count) }));
+}
+
+/// ZPOPMAX key count - Like `zpopmax`, with the items copied into a slice
+/// from `allocator`, best an arena. If the allocation fails, the popped
+/// items are lost.
+pub fn zpopmaxAlloc(self: *Connection, allocator: Allocator, key: []const u8, count: usize) ![]MemberScore {
+    var it = try self.zpopmax(key, count);
+    defer it.deinit();
+    return it.collectAlloc(allocator);
 }
 
 // --- Scan commands ---
@@ -2580,6 +2752,48 @@ test "sorted sets" {
     try std.testing.expectEqual(0, try conn.zcard("zset"));
     try std.testing.expectEqual(1, try conn.zadd("zset", &.{.{ .member = "x", .score = 0 }}));
     try std.testing.expectEqual(1, try conn.zrem("zset", &.{ "x", "missing" }));
+}
+
+test "Alloc forms of array commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    _ = try conn.del(&.{ "alloc_a", "alloc_hash", "alloc_list", "alloc_zset" });
+
+    try conn.set("alloc_a", "1", .none);
+    const values = try conn.mgetAlloc(allocator, &.{ "alloc_a", "alloc_missing" });
+    try std.testing.expectEqual(2, values.len);
+    try std.testing.expectEqualStrings("1", values[0].?);
+    try std.testing.expectEqual(null, values[1]);
+
+    _ = try conn.hset("alloc_hash", "f", "v");
+    const fields = try conn.hgetallAlloc(allocator, "alloc_hash");
+    try std.testing.expectEqual(1, fields.len);
+    try std.testing.expectEqualStrings("f", fields[0].field);
+    try std.testing.expectEqualStrings("v", fields[0].value);
+
+    _ = try conn.rpush("alloc_list", &.{ "x", "y", "z" });
+    const elements = try conn.lrangeAlloc(allocator, "alloc_list", 0, -1);
+    try std.testing.expectEqual(3, elements.len);
+    try std.testing.expectEqualStrings("z", elements[2]);
+
+    // A missing key is an empty slice.
+    const none = try conn.smembersAlloc(allocator, "alloc_missing");
+    try std.testing.expectEqual(0, none.len);
+
+    _ = try conn.zadd("alloc_zset", &.{ .{ .member = "m", .score = 1.5 }, .{ .member = "n", .score = 2 } });
+    const members = try conn.zrangeWithScoresAlloc(allocator, "alloc_zset", 0, -1);
+    try std.testing.expectEqual(2, members.len);
+    try std.testing.expectEqualStrings("n", members[1].member);
+    try std.testing.expectEqual(2, members[1].score);
+
+    // The wrong type is an error, and the connection stays usable.
+    try std.testing.expectError(error.RedisError, conn.lrangeAlloc(allocator, "alloc_hash", 0, -1));
+    try conn.ping();
+    _ = try conn.del(&.{ "alloc_a", "alloc_hash", "alloc_list", "alloc_zset" });
 }
 
 test "setnx, setxx and setget" {
