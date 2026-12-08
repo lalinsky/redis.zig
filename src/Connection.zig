@@ -22,6 +22,8 @@ pub const MemberScore = protocol.MemberScore;
 pub const KeyValue = protocol.KeyValue;
 pub const KeyType = protocol.KeyType;
 pub const Expiry = protocol.Expiry;
+pub const Ttl = protocol.Ttl;
+pub const ExpireTime = protocol.ExpireTime;
 pub const ScanOpts = protocol.ScanOpts;
 pub const ListEnd = protocol.ListEnd;
 pub const InsertPosition = protocol.InsertPosition;
@@ -794,17 +796,18 @@ pub fn decrby(self: *Connection, key: []const u8, delta: i64) !i64 {
     return self.command(&.{ "DECRBY", key, delta_str }, Reply.readInteger, .{});
 }
 
-/// EXPIRE key seconds - Set a timeout on key
-pub fn expire(self: *Connection, key: []const u8, seconds: u32) !bool {
-    var seconds_buf: [32]u8 = undefined;
-    const seconds_str = std.fmt.bufPrint(&seconds_buf, "{d}", .{seconds}) catch unreachable;
-    const result = try self.command(&.{ "EXPIRE", key, seconds_str }, Reply.readInteger, .{});
-    return result == 1;
+/// EXPIRE/PEXPIRE key timeout - Set a timeout on a key. Sent as EXPIRE if
+/// `duration` is whole seconds, otherwise as PEXPIRE, rounded up to
+/// milliseconds. One that isn't positive deletes the key. Returns false if
+/// the key doesn't exist.
+pub fn expire(self: *Connection, key: []const u8, duration: std.Io.Duration) !bool {
+    return try self.commandWith(protocol.writeExpire, .{ key, duration }, Reply.readInteger, .{}) == 1;
 }
 
-/// TTL key - Get the time to live for a key in seconds
-pub fn ttl(self: *Connection, key: []const u8) !i64 {
-    return self.command(&.{ "TTL", key }, Reply.readInteger, .{});
+/// PTTL key - Get the time to live of a key, in whole milliseconds, or
+/// whether it has no timeout or doesn't exist
+pub fn ttl(self: *Connection, key: []const u8) !Ttl {
+    return self.command(&.{ "PTTL", key }, protocol.readTtl, .{});
 }
 
 /// EXISTS key [key ...] - Determine if keys exist
@@ -812,30 +815,18 @@ pub fn exists(self: *Connection, keys: []const []const u8) !i64 {
     return self.keysCommand("EXISTS", keys);
 }
 
-/// PEXPIRE key milliseconds - Set a timeout on a key in milliseconds.
-/// Returns false if the key doesn't exist.
-pub fn pexpire(self: *Connection, key: []const u8, milliseconds: i64) !bool {
-    var ms_buf: [20]u8 = undefined;
-    return try self.command(&.{ "PEXPIRE", key, protocol.formatInt(&ms_buf, milliseconds) }, Reply.readInteger, .{}) == 1;
-}
-
-/// EXPIREAT key unix-time-seconds - Set the time at which a key expires.
-/// Returns false if the key doesn't exist.
-pub fn expireat(self: *Connection, key: []const u8, unix_seconds: i64) !bool {
-    var time_buf: [20]u8 = undefined;
-    return try self.command(&.{ "EXPIREAT", key, protocol.formatInt(&time_buf, unix_seconds) }, Reply.readInteger, .{}) == 1;
+/// EXPIREAT/PEXPIREAT key time - Set the time at which a key expires,
+/// on the `.real` clock. Sent as EXPIREAT if `timestamp` is whole seconds,
+/// otherwise as PEXPIREAT, rounded up to milliseconds. A time in the past
+/// deletes the key. Returns false if the key doesn't exist.
+pub fn expireat(self: *Connection, key: []const u8, timestamp: std.Io.Timestamp) !bool {
+    return try self.commandWith(protocol.writeExpireat, .{ key, timestamp }, Reply.readInteger, .{}) == 1;
 }
 
 /// PERSIST key - Remove the timeout of a key. Returns false if the key
 /// doesn't exist or has no timeout.
 pub fn persist(self: *Connection, key: []const u8) !bool {
     return try self.command(&.{ "PERSIST", key }, Reply.readInteger, .{}) == 1;
-}
-
-/// PTTL key - Get the time to live for a key in milliseconds: -1 if it has
-/// no timeout, -2 if it doesn't exist
-pub fn pttl(self: *Connection, key: []const u8) !i64 {
-    return self.command(&.{ "PTTL", key }, Reply.readInteger, .{});
 }
 
 /// RENAME key newkey - Rename a key, replacing `new_key` if it exists
@@ -856,15 +847,11 @@ pub fn copy(self: *Connection, source: []const u8, destination: []const u8, opts
     return try self.command(args, Reply.readInteger, .{}) == 1;
 }
 
-/// EXPIRETIME key - Get the Unix time in seconds at which a key expires: -1
-/// if it has no timeout, -2 if it doesn't exist
-pub fn expiretime(self: *Connection, key: []const u8) !i64 {
-    return self.command(&.{ "EXPIRETIME", key }, Reply.readInteger, .{});
-}
-
-/// PEXPIRETIME key - Like `expiretime`, in milliseconds
-pub fn pexpiretime(self: *Connection, key: []const u8) !i64 {
-    return self.command(&.{ "PEXPIRETIME", key }, Reply.readInteger, .{});
+/// PEXPIRETIME key - Get the time at which a key expires, on the `.real`
+/// clock, in whole milliseconds, or whether it has no timeout or doesn't
+/// exist
+pub fn expiretime(self: *Connection, key: []const u8) !ExpireTime {
+    return self.command(&.{ "PEXPIRETIME", key }, protocol.readExpireTime, .{});
 }
 
 /// TYPE key - Get the type of the value stored at a key, `.none` if it
@@ -1939,8 +1926,8 @@ test "set with expiration" {
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("ttl_value", value.?);
 
-    const ttl_val = try conn.ttl("ttl_key");
-    try std.testing.expect(ttl_val > 0 and ttl_val <= 60);
+    const ttl_ms = (try conn.ttl("ttl_key")).in.toMilliseconds();
+    try std.testing.expect(ttl_ms > 0 and ttl_ms <= 60_000);
 }
 
 test "del" {
@@ -2004,11 +1991,17 @@ test "expire and ttl" {
 
     try conn.set("expire_test", "value", .none);
 
-    const was_set = try conn.expire("expire_test", 100);
-    try std.testing.expect(was_set);
+    try std.testing.expect(try conn.expire("expire_test", .fromSeconds(100)));
+    const ttl_ms = (try conn.ttl("expire_test")).in.toMilliseconds();
+    try std.testing.expect(ttl_ms > 0 and ttl_ms <= 100_000);
 
-    const ttl_val = try conn.ttl("expire_test");
-    try std.testing.expect(ttl_val > 0 and ttl_val <= 100);
+    // Not whole seconds: sent as PEXPIRE.
+    try std.testing.expect(try conn.expire("expire_test", .fromMilliseconds(1500)));
+    try std.testing.expect((try conn.ttl("expire_test")).in.toMilliseconds() <= 1500);
+
+    // Not positive: the key is deleted.
+    try std.testing.expect(try conn.expire("expire_test", .zero));
+    try std.testing.expectEqual(Ttl.missing, try conn.ttl("expire_test"));
 }
 
 test "hset/hget" {
@@ -2378,17 +2371,23 @@ test "key and expiry commands" {
     _ = try conn.rpush("keys_list", &.{"x"});
     try std.testing.expectEqual(.list, try conn.keyType("keys_list"));
 
-    try std.testing.expectEqual(-1, try conn.pttl("keys_a"));
-    try std.testing.expect(try conn.pexpire("keys_a", 60_000));
-    const ms = try conn.pttl("keys_a");
-    try std.testing.expect(ms > 50_000 and ms <= 60_000);
+    try std.testing.expectEqual(Ttl.persistent, try conn.ttl("keys_a"));
+    try std.testing.expect(try conn.expire("keys_a", .fromMilliseconds(60_500)));
+    const ms = (try conn.ttl("keys_a")).in.toMilliseconds();
+    try std.testing.expect(ms > 50_000 and ms <= 60_500);
     try std.testing.expect(try conn.persist("keys_a"));
     try std.testing.expect(!try conn.persist("keys_a"));
-    try std.testing.expect(!try conn.pexpire("keys_missing", 1000));
-    try std.testing.expectEqual(-2, try conn.pttl("keys_missing"));
+    try std.testing.expect(!try conn.expire("keys_missing", .fromSeconds(1)));
+    try std.testing.expectEqual(Ttl.missing, try conn.ttl("keys_missing"));
+
+    // A time in the future, in milliseconds.
+    const now = std.Io.Timestamp.now(std.testing.io, .real);
+    try std.testing.expect(try conn.expireat("keys_list", now.addDuration(.fromMilliseconds(60_500))));
+    const at = (try conn.expiretime("keys_list")).at;
+    try std.testing.expect(@abs(now.durationTo(at).toMilliseconds() - 60_500) <= 1);
 
     // A time in the past deletes the key.
-    try std.testing.expect(try conn.expireat("keys_list", 1));
+    try std.testing.expect(try conn.expireat("keys_list", .fromNanoseconds(std.time.ns_per_s)));
     try std.testing.expectEqual(.none, try conn.keyType("keys_list"));
 
     try conn.rename("keys_a", "keys_b");
@@ -2484,14 +2483,14 @@ test "string commands" {
 
     // SET with an expiry.
     try conn.set("str_c", "x", .{ .in = .fromMilliseconds(60_500) });
-    try std.testing.expect(try conn.pttl("str_c") > 60_000);
+    try std.testing.expect((try conn.ttl("str_c")).in.toMilliseconds() > 60_000);
     try conn.set("str_c", "y", .keep_ttl);
-    try std.testing.expect(try conn.pttl("str_c") > 50_000);
+    try std.testing.expect((try conn.ttl("str_c")).in.toMilliseconds() > 50_000);
     try conn.set("str_c", "z", .none);
-    try std.testing.expectEqual(-1, try conn.pttl("str_c"));
+    try std.testing.expectEqual(Ttl.persistent, try conn.ttl("str_c"));
     const now = std.Io.Timestamp.now(std.testing.io, .real);
     try conn.set("str_c", "z", .{ .at = now.addDuration(.fromSeconds(60)) });
-    const ttl_ms = try conn.pttl("str_c");
+    const ttl_ms = (try conn.ttl("str_c")).in.toMilliseconds();
     // The deadline is rounded up to milliseconds, so it can be 1 ms over.
     try std.testing.expect(ttl_ms > 50_000 and ttl_ms <= 60_001);
     try conn.set("str_c", "z", .{ .at = now.subDuration(.fromSeconds(1)) });
@@ -2513,19 +2512,17 @@ test "getex, getrange, setrange, copy and expiretime" {
         defer value.deinit();
         try std.testing.expectEqualStrings("Hello World", value.value.?);
     }
-    try std.testing.expect(try conn.ttl("misc_a") > 50);
+    try std.testing.expect((try conn.ttl("misc_a")).in.toSeconds() > 50);
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("Hello World", (try conn.getexBuf(&buf, "misc_a", .keep_ttl)).?);
-    try std.testing.expect(try conn.ttl("misc_a") > 50);
-    const exp = try conn.expiretime("misc_a");
-    try std.testing.expect(exp > 1_700_000_000);
-    // EXPIRETIME rounds to whole seconds.
-    try std.testing.expect(@abs(try conn.pexpiretime("misc_a") - exp * 1000) <= 1000);
+    try std.testing.expect((try conn.ttl("misc_a")).in.toSeconds() > 50);
+    const exp = (try conn.expiretime("misc_a")).at;
+    try std.testing.expect(exp.toSeconds() > 1_700_000_000);
     const owned = (try conn.getexAlloc(std.testing.allocator, "misc_a", .none)).?;
     std.testing.allocator.free(owned);
-    try std.testing.expectEqual(-1, try conn.ttl("misc_a"));
-    try std.testing.expectEqual(-1, try conn.expiretime("misc_a"));
-    try std.testing.expectEqual(-2, try conn.expiretime("misc_missing"));
+    try std.testing.expectEqual(Ttl.persistent, try conn.ttl("misc_a"));
+    try std.testing.expectEqual(ExpireTime.persistent, try conn.expiretime("misc_a"));
+    try std.testing.expectEqual(ExpireTime.missing, try conn.expiretime("misc_missing"));
     try std.testing.expectEqual(null, try conn.getexBuf(&buf, "misc_missing", .none));
 
     {
@@ -2807,7 +2804,7 @@ test "setnx, setxx and setget" {
     try std.testing.expect(try conn.setnx("cond_key", "a", .{ .in = .fromSeconds(60) }));
     try std.testing.expect(!try conn.setnx("cond_key", "b", .none));
     try std.testing.expect(try conn.setxx("cond_key", "c", .keep_ttl));
-    try std.testing.expect(try conn.ttl("cond_key") > 50);
+    try std.testing.expect((try conn.ttl("cond_key")).in.toSeconds() > 50);
 
     {
         var old = try conn.setget("cond_key", "d", .none);

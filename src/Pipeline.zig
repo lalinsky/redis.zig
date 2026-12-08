@@ -22,7 +22,7 @@ pool: ?*Pool,
 pending: std.ArrayList(Kind) = .empty,
 
 /// How to read a reply, and which `Result` it becomes.
-const Kind = enum { ok, integer, boolean, ok_or_nil, float, string };
+const Kind = enum { ok, integer, boolean, ok_or_nil, float, string, ttl, expire_time };
 
 /// The result of one command: what the command returns on `Connection`, or
 /// the error the server replied with. Check for `.err` before reading the
@@ -35,6 +35,10 @@ pub const Result = union(enum) {
     float: ?f64,
     /// Null when the key, field or element doesn't exist.
     string: ?[]u8,
+    /// The result of `ttl`.
+    ttl: Connection.Ttl,
+    /// The result of `expiretime`.
+    expire_time: Connection.ExpireTime,
     /// The Redis error reply, such as `WRONGTYPE Operation against a key
     /// holding the wrong kind of value`.
     err: []u8,
@@ -111,6 +115,8 @@ fn readResult(self: *Pipeline, kind: Kind, allocator: Allocator) !Result {
         .ok_or_nil => .{ .boolean = try protocol.readOkOrNil(&reply) },
         .float => .{ .float = try protocol.readFloatOrNull(&reply) },
         .string => .{ .string = try protocol.readBulkAlloc(&reply, allocator) },
+        .ttl => .{ .ttl = try protocol.readTtl(&reply) },
+        .expire_time => .{ .expire_time = try protocol.readExpireTime(&reply) },
     };
 }
 
@@ -191,11 +197,7 @@ pub fn copy(self: *Pipeline, source: []const u8, destination: []const u8, opts: 
 }
 
 pub fn expiretime(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "EXPIRETIME", key }, .integer);
-}
-
-pub fn pexpiretime(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "PEXPIRETIME", key }, .integer);
+    try self.queue(&.{ "PEXPIRETIME", key }, .expire_time);
 }
 
 pub fn del(self: *Pipeline, keys: []const []const u8) !void {
@@ -222,14 +224,12 @@ pub fn decrby(self: *Pipeline, key: []const u8, delta: i64) !void {
     try self.queue(&.{ "DECRBY", key, delta_str }, .integer);
 }
 
-pub fn expire(self: *Pipeline, key: []const u8, seconds: u32) !void {
-    var seconds_buf: [32]u8 = undefined;
-    const seconds_str = std.fmt.bufPrint(&seconds_buf, "{d}", .{seconds}) catch unreachable;
-    try self.queue(&.{ "EXPIRE", key, seconds_str }, .boolean);
+pub fn expire(self: *Pipeline, key: []const u8, duration: std.Io.Duration) !void {
+    try self.queueWith(protocol.writeExpire, .{ key, duration }, .boolean);
 }
 
 pub fn ttl(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "TTL", key }, .integer);
+    try self.queue(&.{ "PTTL", key }, .ttl);
 }
 
 pub fn exists(self: *Pipeline, keys: []const []const u8) !void {
@@ -244,22 +244,12 @@ fn keysCommand(self: *Pipeline, name: []const u8, keys: []const []const u8) !voi
     try self.queueWith(protocol.writeNamedCommand, .{ name, keys }, .integer);
 }
 
-pub fn pexpire(self: *Pipeline, key: []const u8, milliseconds: i64) !void {
-    var ms_buf: [20]u8 = undefined;
-    try self.queue(&.{ "PEXPIRE", key, protocol.formatInt(&ms_buf, milliseconds) }, .boolean);
-}
-
-pub fn expireat(self: *Pipeline, key: []const u8, unix_seconds: i64) !void {
-    var time_buf: [20]u8 = undefined;
-    try self.queue(&.{ "EXPIREAT", key, protocol.formatInt(&time_buf, unix_seconds) }, .boolean);
+pub fn expireat(self: *Pipeline, key: []const u8, timestamp: std.Io.Timestamp) !void {
+    try self.queueWith(protocol.writeExpireat, .{ key, timestamp }, .boolean);
 }
 
 pub fn persist(self: *Pipeline, key: []const u8) !void {
     try self.queue(&.{ "PERSIST", key }, .boolean);
-}
-
-pub fn pttl(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "PTTL", key }, .integer);
 }
 
 pub fn rename(self: *Pipeline, key: []const u8, new_key: []const u8) !void {
@@ -500,7 +490,7 @@ fn freeValues(allocator: Allocator, results: []const Result) void {
     for (results) |result| switch (result) {
         .string => |value| if (value) |v| allocator.free(v),
         .err => |message| allocator.free(message),
-        .ok, .integer, .boolean, .float => {},
+        .ok, .integer, .boolean, .float, .ttl, .expire_time => {},
     };
 }
 
@@ -628,10 +618,11 @@ test "pipeline key and set commands" {
     try conn.set("pipe_keys_a", "1", .none);
 
     var pipe = Pipeline.init(&conn, null);
-    try pipe.pexpire("pipe_keys_a", 60_000);
+    try pipe.expire("pipe_keys_a", .fromMilliseconds(60_500));
+    try pipe.ttl("pipe_keys_a");
     try pipe.persist("pipe_keys_a");
-    try pipe.pttl("pipe_keys_a");
-    try pipe.expireat("pipe_keys_a", 4_000_000_000);
+    try pipe.ttl("pipe_keys_a");
+    try pipe.expireat("pipe_keys_a", .fromNanoseconds(4_000_000_000_500 * std.time.ns_per_ms));
     try pipe.rename("pipe_keys_a", "pipe_keys_b");
     try pipe.renamenx("pipe_keys_b", "pipe_keys_a");
     try pipe.sadd("pipe_set", &.{ "x", "y" });
@@ -646,17 +637,19 @@ test "pipeline key and set commands" {
     const results = try pipe.exec(arena.allocator());
 
     try std.testing.expect(results[0].boolean);
-    try std.testing.expect(results[1].boolean);
-    try std.testing.expectEqual(-1, results[2].integer);
-    try std.testing.expect(results[3].boolean);
-    try std.testing.expectEqual(.ok, std.meta.activeTag(results[4]));
-    try std.testing.expect(results[5].boolean);
-    try std.testing.expectEqual(2, results[6].integer);
-    try std.testing.expectEqual(1, results[7].integer);
+    const ms = results[1].ttl.in.toMilliseconds();
+    try std.testing.expect(ms > 50_000 and ms <= 60_500);
+    try std.testing.expect(results[2].boolean);
+    try std.testing.expectEqual(Connection.Ttl.persistent, results[3].ttl);
+    try std.testing.expect(results[4].boolean);
+    try std.testing.expectEqual(.ok, std.meta.activeTag(results[5]));
+    try std.testing.expect(results[6].boolean);
+    try std.testing.expectEqual(2, results[7].integer);
     try std.testing.expectEqual(1, results[8].integer);
-    try std.testing.expect(results[9].boolean);
-    try std.testing.expectEqualStrings("x", results[10].string.?);
-    try std.testing.expectEqual(1, results[11].integer);
+    try std.testing.expectEqual(1, results[9].integer);
+    try std.testing.expect(results[10].boolean);
+    try std.testing.expectEqualStrings("x", results[11].string.?);
+    try std.testing.expectEqual(1, results[12].integer);
 }
 
 test "pipeline string commands" {
@@ -734,7 +727,7 @@ test "pipeline misc commands" {
     var pipe = Pipeline.init(&conn, null);
     try pipe.getex("pipe_misc_a", .{ .in = .fromSeconds(60) });
     try pipe.expiretime("pipe_misc_a");
-    try pipe.pexpiretime("pipe_misc_missing");
+    try pipe.expiretime("pipe_misc_missing");
     try pipe.getrange("pipe_misc_a", 1, 2);
     try pipe.setrange("pipe_misc_a", 5, "!");
     try pipe.copy("pipe_misc_a", "pipe_misc_b", .{});
@@ -748,8 +741,8 @@ test "pipeline misc commands" {
     const results = try pipe.exec(arena.allocator());
 
     try std.testing.expectEqualStrings("hello", results[0].string.?);
-    try std.testing.expect(results[1].integer > 0);
-    try std.testing.expectEqual(-2, results[2].integer);
+    try std.testing.expect(results[1].expire_time.at.toSeconds() > 1_700_000_000);
+    try std.testing.expectEqual(Connection.ExpireTime.missing, results[2].expire_time);
     try std.testing.expectEqualStrings("el", results[3].string.?);
     try std.testing.expectEqual(6, results[4].integer);
     try std.testing.expect(results[5].boolean);

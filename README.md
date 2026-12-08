@@ -232,11 +232,11 @@ buffer.
 
 - `del(keys)`, `unlink(keys)` - Delete keys (`unlink` frees their memory in the background)
 - `exists(keys)` - Count how many of the keys exist
-- `expire(key, seconds)`, `pexpire(key, milliseconds)` - Set a timeout on a key
-- `expireat(key, unix_seconds)` - Set the time at which a key expires
+- `expire(key, duration)` - Set a timeout on a key, as a `std.Io.Duration`
+- `expireat(key, timestamp)` - Set the time at which a key expires, as a `std.Io.Timestamp`
 - `persist(key)` - Remove the timeout of a key
-- `ttl(key)`, `pttl(key)` - Get the time to live of a key in seconds or milliseconds
-- `expiretime(key)`, `pexpiretime(key)` - Get the Unix time at which a key expires
+- `ttl(key)` - Get the time to live of a key, as `redis.Ttl`: `.missing`, `.persistent` or `.{ .in = duration }`
+- `expiretime(key)` - Get the time at which a key expires, as `redis.ExpireTime`: `.missing`, `.persistent` or `.{ .at = timestamp }`
 - `copy(source, destination, opts)` - Copy the value of a key; `.{ .replace = true }` overwrites the destination
 - `rename(key, new_key)`, `renamenx(key, new_key)` - Rename a key
 - `keyType(key)` - Get the type of the value stored at a key, as `redis.KeyType`
@@ -385,9 +385,9 @@ supported until there's an API for them: they are a compile error on
 Queue commands on a `Pipeline` and send them together with
 `exec(allocator)`. It returns one `Pipeline.Result` per command, holding
 what the command returns on `Connection`: `.ok`, `.integer`, `.boolean`,
-`.float` or `.string`. A command that failed gets `.err` with the Redis
-error message, and the others still run. With an arena, free the arena;
-otherwise use `Pipeline.freeResults`.
+`.float`, `.string`, `.ttl` or `.expire_time`. A command that failed gets
+`.err` with the Redis error message, and the others still run. With an
+arena, free the arena; otherwise use `Pipeline.freeResults`.
 
 ```zig
 var pipe = try client.pipeline();

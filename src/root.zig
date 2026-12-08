@@ -14,6 +14,8 @@ pub const tls = @import("ztls");
 
 // Re-export types
 pub const Expiry = Connection.Expiry;
+pub const Ttl = Connection.Ttl;
+pub const ExpireTime = Connection.ExpireTime;
 pub const Error = Connection.Error;
 pub const FieldValue = Connection.FieldValue;
 pub const MemberScore = Connection.MemberScore;
