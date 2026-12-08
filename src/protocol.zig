@@ -218,6 +218,66 @@ pub const Expiry = union(enum) {
     at: std.Io.Timestamp,
 };
 
+/// The time to live of a key, as PTTL reports it.
+pub const Ttl = union(enum) {
+    /// The key doesn't exist.
+    missing,
+    /// The key has no timeout.
+    persistent,
+    /// The key expires after this long, in whole milliseconds.
+    in: std.Io.Duration,
+};
+
+/// When a key expires, as PEXPIRETIME reports it.
+pub const ExpireTime = union(enum) {
+    /// The key doesn't exist.
+    missing,
+    /// The key has no timeout.
+    persistent,
+    /// The key expires at this point in time on the `.real` clock, measured
+    /// from the Unix epoch, in whole milliseconds.
+    at: std.Io.Timestamp,
+};
+
+/// A PTTL reply: milliseconds, -1 for no timeout or -2 for a missing key.
+pub fn readTtl(reply: *Reply) Reply.Error!Ttl {
+    return switch (try reply.readInteger()) {
+        -2 => .missing,
+        -1 => .persistent,
+        else => |ms| if (ms < 0) error.UnexpectedType else .{ .in = .fromMilliseconds(ms) },
+    };
+}
+
+/// A PEXPIRETIME reply: Unix time in milliseconds, -1 for no timeout or -2
+/// for a missing key.
+pub fn readExpireTime(reply: *Reply) Reply.Error!ExpireTime {
+    return switch (try reply.readInteger()) {
+        -2 => .missing,
+        -1 => .persistent,
+        else => |ms| if (ms < 0) error.UnexpectedType else .{ .at = .fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms) },
+    };
+}
+
+/// Write EXPIRE, or PEXPIRE if `duration` isn't whole seconds; see
+/// `Expiry.in`.
+pub fn writeExpire(writer: *Writer, key: []const u8, duration: std.Io.Duration) Request.Error!void {
+    try writeKeyTime(writer, "EXPIRE", "PEXPIRE", key, duration.nanoseconds);
+}
+
+/// Write EXPIREAT, or PEXPIREAT if `timestamp` isn't whole seconds; see
+/// `Expiry.at`.
+pub fn writeExpireat(writer: *Writer, key: []const u8, timestamp: std.Io.Timestamp) Request.Error!void {
+    try writeKeyTime(writer, "EXPIREAT", "PEXPIREAT", key, @max(timestamp.nanoseconds, 1));
+}
+
+fn writeKeyTime(writer: *Writer, seconds_name: []const u8, ms_name: []const u8, key: []const u8, ns: i96) Request.Error!void {
+    const time = splitTime(ns);
+    var req: Request = try .begin(writer, 3);
+    try req.args(&.{ if (time.seconds) seconds_name else ms_name, key });
+    try req.int(time.value);
+    try req.end();
+}
+
 /// Write SET, followed by `extra` options such as NX or GET.
 pub fn writeSet(writer: *Writer, key: []const u8, value: []const u8, expiry: Expiry, extra: []const []const u8) Request.Error!void {
     const expiry_len: usize = switch (expiry) {
@@ -296,12 +356,16 @@ pub const InsertPosition = enum {
 /// The option and value of a time in nanoseconds: whole seconds if exact,
 /// otherwise milliseconds rounded up.
 fn writeExpiry(req: *Request, seconds_name: []const u8, ms_name: []const u8, ns: i96) Request.Error!void {
-    if (@mod(ns, std.time.ns_per_s) == 0) {
-        try req.arg(seconds_name);
-        return req.int(@divExact(ns, std.time.ns_per_s));
-    }
-    try req.arg(ms_name);
-    try req.int(@divFloor(ns, std.time.ns_per_ms) + @intFromBool(@mod(ns, std.time.ns_per_ms) != 0));
+    const time = splitTime(ns);
+    try req.arg(if (time.seconds) seconds_name else ms_name);
+    try req.int(time.value);
+}
+
+/// A time in nanoseconds as whole seconds if exact, otherwise as
+/// milliseconds rounded up.
+fn splitTime(ns: i96) struct { seconds: bool, value: i96 } {
+    if (@mod(ns, std.time.ns_per_s) == 0) return .{ .seconds = true, .value = @divExact(ns, std.time.ns_per_s) };
+    return .{ .seconds = false, .value = @divFloor(ns, std.time.ns_per_ms) + @intFromBool(@mod(ns, std.time.ns_per_ms) != 0) };
 }
 
 /// Options of the SCAN family.
@@ -525,6 +589,37 @@ test "writeSet" {
         writeSet,
         .{ "k", "v", Expiry{ .at = .fromNanoseconds(std.math.maxInt(i96)) }, &.{ "XX", "GET" } },
     );
+}
+
+test "writeExpire and writeExpireat" {
+    try expectCommand(&.{ "EXPIRE", "k", "60" }, writeExpire, .{ "k", std.Io.Duration.fromSeconds(60) });
+    try expectCommand(&.{ "PEXPIRE", "k", "1500" }, writeExpire, .{ "k", std.Io.Duration.fromMilliseconds(1500) });
+    try expectCommand(&.{ "EXPIRE", "k", "0" }, writeExpire, .{ "k", std.Io.Duration.zero });
+    try expectCommand(&.{ "PEXPIRE", "k", "1" }, writeExpire, .{ "k", std.Io.Duration.fromNanoseconds(1) });
+    try expectCommand(&.{ "PEXPIRE", "k", "0" }, writeExpire, .{ "k", std.Io.Duration.fromNanoseconds(-1) });
+    try expectCommand(&.{ "PEXPIREAT", "k", "1700000000500" }, writeExpireat, .{ "k", std.Io.Timestamp.fromNanoseconds(1_700_000_000_500 * std.time.ns_per_ms) });
+    try expectCommand(&.{ "EXPIREAT", "k", "1700000000" }, writeExpireat, .{ "k", std.Io.Timestamp.fromNanoseconds(1_700_000_000 * std.time.ns_per_s) });
+    try expectCommand(&.{ "PEXPIREAT", "k", "1" }, writeExpireat, .{ "k", std.Io.Timestamp.zero });
+}
+
+test "readTtl and readExpireTime" {
+    var reader: std.Io.Reader = .fixed(":-2\r\n:-1\r\n:1500\r\n:-3\r\n:-2\r\n:-1\r\n:1700000000123\r\n:-3\r\n");
+    var reply: Reply = .init(&reader);
+    try std.testing.expectEqual(Ttl.missing, try readTtl(&reply));
+    reply = .init(&reader);
+    try std.testing.expectEqual(Ttl.persistent, try readTtl(&reply));
+    reply = .init(&reader);
+    try std.testing.expectEqual(Ttl{ .in = .fromMilliseconds(1500) }, try readTtl(&reply));
+    reply = .init(&reader);
+    try std.testing.expectError(error.UnexpectedType, readTtl(&reply));
+    reply = .init(&reader);
+    try std.testing.expectEqual(ExpireTime.missing, try readExpireTime(&reply));
+    reply = .init(&reader);
+    try std.testing.expectEqual(ExpireTime.persistent, try readExpireTime(&reply));
+    reply = .init(&reader);
+    try std.testing.expectEqual(ExpireTime{ .at = .fromNanoseconds(1_700_000_000_123 * std.time.ns_per_ms) }, try readExpireTime(&reply));
+    reply = .init(&reader);
+    try std.testing.expectError(error.UnexpectedType, readExpireTime(&reply));
 }
 
 test "writeScan" {

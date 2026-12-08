@@ -33,8 +33,10 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("SET test = value123 (expires in 60s)\n", .{});
 
     if (try client.getAlloc(arena.allocator(), "test")) |value| {
-        const ttl = try client.ttl("test");
-        std.debug.print("GET test = {s} (ttl={d}s)\n", .{ value, ttl });
+        switch (try client.ttl("test")) {
+            .in => |ttl| std.debug.print("GET test = {s} (ttl={d}s)\n", .{ value, ttl.toSeconds() }),
+            .missing, .persistent => std.debug.print("GET test = {s} (no ttl)\n", .{value}),
+        }
     }
 
     // Delete

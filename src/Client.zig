@@ -146,6 +146,8 @@ pub const Options = struct {
 
 // Re-export types for convenience
 pub const Expiry = Connection.Expiry;
+pub const Ttl = Connection.Ttl;
+pub const ExpireTime = Connection.ExpireTime;
 pub const ScanOpts = Connection.ScanOpts;
 pub const ListEnd = Connection.ListEnd;
 pub const InsertPosition = Connection.InsertPosition;
@@ -580,11 +582,11 @@ pub fn decrby(self: *Client, key: []const u8, delta: i64) !i64 {
     return self.run(Connection.decrby, .{ key, delta });
 }
 
-pub fn expire(self: *Client, key: []const u8, seconds: u32) !bool {
-    return self.run(Connection.expire, .{ key, seconds });
+pub fn expire(self: *Client, key: []const u8, duration: std.Io.Duration) !bool {
+    return self.run(Connection.expire, .{ key, duration });
 }
 
-pub fn ttl(self: *Client, key: []const u8) !i64 {
+pub fn ttl(self: *Client, key: []const u8) !Ttl {
     return self.run(Connection.ttl, .{key});
 }
 
@@ -596,20 +598,12 @@ pub fn unlink(self: *Client, keys: []const []const u8) !i64 {
     return self.run(Connection.unlink, .{keys});
 }
 
-pub fn pexpire(self: *Client, key: []const u8, milliseconds: i64) !bool {
-    return self.run(Connection.pexpire, .{ key, milliseconds });
-}
-
-pub fn expireat(self: *Client, key: []const u8, unix_seconds: i64) !bool {
-    return self.run(Connection.expireat, .{ key, unix_seconds });
+pub fn expireat(self: *Client, key: []const u8, timestamp: std.Io.Timestamp) !bool {
+    return self.run(Connection.expireat, .{ key, timestamp });
 }
 
 pub fn persist(self: *Client, key: []const u8) !bool {
     return self.run(Connection.persist, .{key});
-}
-
-pub fn pttl(self: *Client, key: []const u8) !i64 {
-    return self.run(Connection.pttl, .{key});
 }
 
 pub fn rename(self: *Client, key: []const u8, new_key: []const u8) !void {
@@ -624,12 +618,8 @@ pub fn copy(self: *Client, source: []const u8, destination: []const u8, opts: Co
     return self.run(Connection.copy, .{ source, destination, opts });
 }
 
-pub fn expiretime(self: *Client, key: []const u8) !i64 {
+pub fn expiretime(self: *Client, key: []const u8) !ExpireTime {
     return self.run(Connection.expiretime, .{key});
-}
-
-pub fn pexpiretime(self: *Client, key: []const u8) !i64 {
-    return self.run(Connection.pexpiretime, .{key});
 }
 
 pub fn keyType(self: *Client, key: []const u8) !KeyType {
