@@ -767,11 +767,11 @@ pub fn brpop(self: *Client, keys: []const []const u8, timeout: ?std.Io.Duration)
     return self.run(Connection.brpop, .{ keys, timeout });
 }
 
-pub fn blpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue.Owned {
+pub fn blpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
     return self.run(Connection.blpopAlloc, .{ allocator, keys, timeout });
 }
 
-pub fn brpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue.Owned {
+pub fn brpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
     return self.run(Connection.brpopAlloc, .{ allocator, keys, timeout });
 }
 

@@ -17,41 +17,10 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Reply = @import("Reply.zig");
 
-/// A field of a hash and its value.
-pub const FieldValue = struct {
-    field: []const u8,
-    value: []const u8,
-
-    /// A field and a value owned by the caller, as `nextAlloc` returns them.
-    pub const Owned = struct {
-        field: []u8,
-        value: []u8,
-
-        /// Free the field and the value.
-        pub fn deinit(self: Owned, allocator: Allocator) void {
-            allocator.free(self.field);
-            allocator.free(self.value);
-        }
-    };
-};
+pub const FieldValue = struct { field: []const u8, value: []const u8 };
 
 /// A member of a sorted set and its score.
-pub const MemberScore = struct {
-    member: []const u8,
-    score: f64,
-
-    /// A member owned by the caller and its score, as `nextAlloc` returns
-    /// them.
-    pub const Owned = struct {
-        member: []u8,
-        score: f64,
-
-        /// Free the member.
-        pub fn deinit(self: Owned, allocator: Allocator) void {
-            allocator.free(self.member);
-        }
-    };
-};
+pub const MemberScore = struct { member: []const u8, score: f64 };
 
 /// The type of the value stored at a key, as reported by TYPE.
 pub const KeyType = enum { none, string, list, set, zset, hash, stream, other };
@@ -62,23 +31,7 @@ pub fn readKeyType(reply: *Reply) Reply.Error!KeyType {
 }
 
 /// A key and a value, such as the list and the element popped by BLPOP.
-pub const KeyValue = struct {
-    key: []const u8,
-    value: []const u8,
-
-    /// A key and a value owned by the caller, as `blpopAlloc` and `brpopAlloc`
-    /// return them.
-    pub const Owned = struct {
-        key: []u8,
-        value: []u8,
-
-        /// Free the key and the value.
-        pub fn deinit(self: Owned, allocator: Allocator) void {
-            allocator.free(self.key);
-            allocator.free(self.value);
-        }
-    };
-};
+pub const KeyValue = struct { key: []const u8, value: []const u8 };
 
 pub const Value = union(enum) {
     simple_string: []const u8,
@@ -487,7 +440,7 @@ pub fn readKeyValue(reply: *Reply) Reply.Error!?KeyValue {
 }
 
 /// A key and a value, copied into memory from `allocator`, or null for nil.
-pub fn readKeyValueAlloc(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})!?KeyValue.Owned {
+pub fn readKeyValueAlloc(reply: *Reply, allocator: Allocator) (Reply.Error || error{OutOfMemory})!?KeyValue {
     const len = try reply.readArray() orelse return null;
     if (len != 2) return error.UnexpectedType;
     const key, const value = try reply.readStringPairAlloc(allocator);

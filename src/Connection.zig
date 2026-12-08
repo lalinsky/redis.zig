@@ -1074,17 +1074,17 @@ fn blockingPop(self: *Connection, name: []const u8, keys: []const []const u8, ti
 
 /// BLPOP key [key ...] timeout - Like `blpop`, but the key and the element
 /// are copied into memory from `allocator`
-pub fn blpopAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue.Owned {
+pub fn blpopAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
     return self.blockingPopAlloc("BLPOP", allocator, keys, timeout);
 }
 
 /// BRPOP key [key ...] timeout - Like `brpop`, but the key and the element
 /// are copied into memory from `allocator`
-pub fn brpopAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue.Owned {
+pub fn brpopAlloc(self: *Connection, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
     return self.blockingPopAlloc("BRPOP", allocator, keys, timeout);
 }
 
-fn blockingPopAlloc(self: *Connection, name: []const u8, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue.Owned {
+fn blockingPopAlloc(self: *Connection, name: []const u8, allocator: Allocator, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
     return self.commandWaiting(protocol.writeBlockingPop, .{ name, keys, timeout }, blockingWait(timeout), protocol.readKeyValueAlloc, .{allocator});
 }
 
@@ -2164,7 +2164,8 @@ test "blpop and brpop" {
     }
     {
         const popped = (try conn.brpopAlloc(std.testing.allocator, &.{"blpop_b"}, .fromSeconds(1))).?;
-        defer popped.deinit(std.testing.allocator);
+        defer std.testing.allocator.free(popped.key);
+        defer std.testing.allocator.free(popped.value);
         try std.testing.expectEqualStrings("y", popped.value);
     }
     {
@@ -2493,7 +2494,7 @@ test "scan commands" {
         var page = try conn.zscan("scan_zset", 0, .{});
         defer page.deinit();
         const pair = (try page.nextAlloc(std.testing.allocator)).?;
-        defer pair.deinit(std.testing.allocator);
+        defer std.testing.allocator.free(pair.member);
         try std.testing.expectEqualStrings("m", pair.member);
         try std.testing.expectEqual(2.5, pair.score);
     }
