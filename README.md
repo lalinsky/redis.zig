@@ -173,7 +173,8 @@ while (try it.next()) |pair| {
   `error.ValueTooLarge` and stays unread.
 - `nextAlloc(allocator)` copies the item into memory from `allocator`,
   without a length limit. Use it for items you keep, or after
-  `error.ValueTooLarge`.
+  `error.ValueTooLarge`. Pairs come back as `redis.FieldValue.Owned` or
+  `redis.MemberScore.Owned`.
 - `remaining()` tells how many items haven't been read yet.
 - The iterator holds its connection until `deinit`, which skips the items
   that weren't read, so you can stop at any point. On `Client`, other
