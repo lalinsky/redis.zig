@@ -363,8 +363,9 @@ for (0..len) |_| {
   wasn't read, so you can stop reading at any point.
 - A Redis error reply returns `error.RedisError` from a typed read, such as
   `readString` or `readInteger`, also for an element inside an array.
-  Reading can continue with the next value. `peekError()` returns the
-  error's message without consuming it. `readValue(allocator)` doesn't
+  Reading can continue with the next value. `lastError()` then returns
+  the error's message, until the next call on the cursor. `peekError()`
+  returns it before reading, without consuming it. `readValue(allocator)` doesn't
   return the error; it gives a `redis.Value` with the `err` tag instead.
   Free the value with `value.deinit(allocator)`.
 
@@ -455,6 +456,14 @@ and the connection stays usable. An error while reading or writing, after
 which the rest of a reply is unknown, breaks the connection. On a dedicated
 `Connection`, commands then return `error.ConnectionBroken`; close it and
 connect again.
+
+Commands return a Redis error reply as `error.RedisError`, without its
+message. To see the messages, such as `WRONGTYPE Operation against a key
+holding the wrong kind of value`, set `log_error_replies`. It logs the
+message of each command whose reply is an error, `query` and AUTH
+included, as a warning in the `.redis` scope; errors inside an array reply
+and pipeline replies aren't logged. To read the message in your code, use
+`query` (see [Query Cursor](#query-cursor)) or a pipeline.
 
 `Client` sends a command again, up to `retry_attempts` times (3 by
 default), when:

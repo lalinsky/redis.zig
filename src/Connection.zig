@@ -13,6 +13,8 @@ const BorrowedKeyValue = borrowed.BorrowedKeyValue;
 
 const Connection = @This();
 
+const log = std.log.scoped(.redis);
+
 /// The smallest `Options.read_buffer_size`. Status and error lines, such as
 /// the reply to a rejected AUTH, have to fit in the read buffer.
 pub const min_read_buffer_size = 256;
@@ -61,6 +63,8 @@ error_reply: ErrorReply = .none,
 used: bool = false,
 /// How long a read waits for the server, from `Options.read_timeout`.
 read_timeout: std.Io.Timeout,
+/// From `Options.log_error_replies`.
+log_error_replies: bool = false,
 
 pub const Phase = enum {
     /// The command is being written. The server hasn't received all of it,
@@ -121,6 +125,14 @@ pub const Options = struct {
     /// Connect over TLS, with what the context loaded. It has to stay valid
     /// until `connect` returns.
     tls: ?*const TlsContext = null,
+    /// Log the message of each command whose reply is an error, such as
+    /// `WRONGTYPE Operation against a key holding the wrong kind of value`,
+    /// as a warning in the `.redis` scope. Commands return only
+    /// `error.RedisError`, so this is how to see what the server said. It
+    /// covers commands, `query` and AUTH while connecting, but not errors
+    /// inside an array reply or `Pipeline` replies, which carry the message
+    /// in `.err`.
+    log_error_replies: bool = false,
 };
 
 /// The certificates TLS connections use, loaded once and shared by any
@@ -276,6 +288,7 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
         .read_buffer = read_buffer,
         .write_buffer = write_buffer,
         .read_timeout = ioTimeout(options.read_timeout),
+        .log_error_replies = options.log_error_replies,
     };
 
     if (tls) |t| {
@@ -526,6 +539,9 @@ fn sendWaiting(self: *Connection, comptime writeFn: anytype, write_args: anytype
     self.used = true;
     const message = try reply.peekError();
     self.error_reply = if (message) |m| classifyErrorReply(m) else .none;
+    if (self.log_error_replies) {
+        if (message) |m| log.warn("error reply: {s}", .{m});
+    }
     return reply;
 }
 
@@ -1687,6 +1703,22 @@ test "simple get/set" {
 
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("test_value", value.?);
+}
+
+test "log_error_replies" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{ .log_error_replies = true });
+    defer conn.close();
+
+    // Logs a warning, and returns the error as usual.
+    try conn.set("log_error_replies", "x", .none);
+    try std.testing.expectError(error.RedisError, conn.llen("log_error_replies"));
+    try std.testing.expectEqual(.none, conn.error_reply);
+
+    var reply = try conn.query("LLEN", &.{"log_error_replies"});
+    defer reply.deinit();
+    try std.testing.expectError(error.RedisError, reply.readInteger());
+    try std.testing.expect(std.mem.startsWith(u8, reply.lastError().?, "WRONGTYPE "));
 }
 
 test "auth" {
