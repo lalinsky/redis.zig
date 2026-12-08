@@ -368,8 +368,25 @@ supported until there's an API for them: they are a compile error on
 ### Pipelining
 
 Queue commands on a `Pipeline` and send them together with
-`exec(allocator)`. It returns one `Pipeline.Result` per command. With an
-arena, free the arena; otherwise use `Pipeline.freeResults`.
+`exec(allocator)`. It returns one `Pipeline.Result` per command, holding
+what the command returns on `Connection`: `.ok`, `.integer`, `.boolean`,
+`.float` or `.string`. A command that failed gets `.err` with the Redis
+error message, and the others still run. With an arena, free the arena;
+otherwise use `Pipeline.freeResults`.
+
+```zig
+var pipe = try client.pipeline();
+defer pipe.deinit();
+try pipe.incr("visits");
+try pipe.get("greeting");
+const results = try pipe.exec(arena.allocator());
+for (results) |result| switch (result) {
+    .err => |message| std.debug.print("failed: {s}\n", .{message}),
+    .integer => |n| std.debug.print("visits: {d}\n", .{n}),
+    .string => |value| std.debug.print("greeting: {?s}\n", .{value}),
+    else => {},
+};
+```
 
 Until `exec` reads the replies, the connection can't run other commands. A
 pipeline dropped with commands still queued breaks its connection, since

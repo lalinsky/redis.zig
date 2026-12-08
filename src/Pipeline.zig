@@ -14,23 +14,30 @@ const Reply = @import("Reply.zig");
 
 const Pipeline = @This();
 
-const max_commands = 64;
-
 conn: *Connection,
 pool: ?*Pool,
-/// The kind of reply of each queued command.
-pending_buf: [max_commands]ResponseType = undefined,
-/// Commands queued by this pipeline and not executed yet. The connection
+/// How to read the reply of each command queued by this pipeline and not
+/// executed yet, allocated from the connection's allocator. The connection
 /// counts them too, in `conn.pipelined`, so it can't run other commands.
-pending_len: usize = 0,
+pending: std.ArrayList(Kind) = .empty,
 
-pub const ResponseType = enum { simple_string, integer, bulk_string, ok_or_nil };
+/// How to read a reply, and which `Result` it becomes.
+const Kind = enum { ok, integer, boolean, ok_or_nil, float, string };
 
+/// The result of one command: what the command returns on `Connection`, or
+/// the error the server replied with. Check for `.err` before reading the
+/// value.
 pub const Result = union(enum) {
-    ok: void,
+    ok,
     integer: i64,
-    bulk_string: ?[]u8,
-    redis_error: void,
+    boolean: bool,
+    /// Null only for `zscore` of a missing member.
+    float: ?f64,
+    /// Null when the key, field or element doesn't exist.
+    string: ?[]u8,
+    /// The Redis error reply, such as `WRONGTYPE Operation against a key
+    /// holding the wrong kind of value`.
+    err: []u8,
 };
 
 pub fn init(conn: *Connection, pool: ?*Pool) Pipeline {
@@ -41,62 +48,69 @@ pub fn init(conn: *Connection, pool: ?*Pool) Pipeline {
 /// their replies would be read in the wrong place.
 fn checkOwner(self: *Pipeline) void {
     std.debug.assert(!self.conn.reply_open); // a Reply is open on the connection
-    std.debug.assert(self.conn.pipelined == self.pending_len); // another Pipeline has commands queued on the connection
+    std.debug.assert(self.conn.pipelined == self.pending.items.len); // another Pipeline has commands queued on the connection
 }
 
-/// Give the connection back. Commands queued but not executed may already
-/// be partly sent, so they leave the connection broken.
+/// Free the queued commands and give the connection back. Commands queued
+/// but not executed may already be partly sent, so they leave the
+/// connection broken.
 pub fn deinit(self: *Pipeline) void {
-    if (self.pending_len > 0) {
-        self.pending_len = 0;
+    if (self.pending.items.len > 0) {
         self.conn.pipelined = 0;
         self.conn.broken = true;
     }
+    self.clearPending();
     if (self.pool) |pool| {
         if (self.conn.broken) pool.discard(self.conn) else pool.release(self.conn);
     }
 }
 
+/// Forget the queued commands, and free the list of them.
+fn clearPending(self: *Pipeline) void {
+    self.pending.deinit(self.conn.gpa);
+    self.pending = .empty;
+}
+
 /// Write a command given as a list of arguments to the connection's buffer
 /// and record the type of its reply.
-fn queue(self: *Pipeline, args: []const []const u8, resp_type: ResponseType) !void {
-    try self.queueWith(protocol.writeCommand, .{args}, resp_type);
+fn queue(self: *Pipeline, args: []const []const u8, kind: Kind) !void {
+    try self.queueWith(protocol.writeCommand, .{args}, kind);
 }
 
 /// Like `queue`, for a command written by `writeFn(writer, write_args...)`.
-/// The limit is checked first, so a rejected command never reaches the
-/// connection.
-fn queueWith(self: *Pipeline, comptime writeFn: anytype, write_args: anytype, resp_type: ResponseType) !void {
+/// Room to record it is made first, so a command that doesn't fit in memory
+/// never reaches the connection.
+fn queueWith(self: *Pipeline, comptime writeFn: anytype, write_args: anytype, kind: Kind) !void {
     if (self.conn.broken) {
         // A failed write cleared the connection's count.
-        self.pending_len = 0;
+        self.clearPending();
         return error.ConnectionBroken;
     }
     self.checkOwner();
-    const count = self.pending_len;
-    if (count >= max_commands) return error.TooManyCommands;
+    try self.pending.ensureUnusedCapacity(self.conn.gpa, 1);
     @call(.auto, writeFn, .{self.conn.writer()} ++ write_args) catch |err| {
-        self.pending_len = 0;
+        self.clearPending();
         return self.conn.writeFailed(err);
     };
-    self.pending_buf[count] = resp_type;
-    self.pending_len = count + 1;
-    self.conn.pipelined = count + 1;
+    self.pending.appendAssumeCapacity(kind);
+    self.conn.pipelined = self.pending.items.len;
 }
 
-/// Read one reply. A Redis error reply becomes `.redis_error`.
-fn readResult(self: *Pipeline, resp_type: ResponseType, allocator: Allocator) !Result {
+/// Read one reply. A Redis error reply becomes `.err`.
+fn readResult(self: *Pipeline, kind: Kind, allocator: Allocator) !Result {
     var reply = self.conn.openReply();
     defer reply.deinit();
-    const result: (Reply.Error || error{OutOfMemory})!Result = switch (resp_type) {
-        .simple_string => if (protocol.readOk(&reply)) .ok else |err| err,
-        .ok_or_nil => if (protocol.readOkOrNil(&reply)) |was_set| .{ .integer = @intFromBool(was_set) } else |err| err,
-        .integer => if (reply.readInteger()) |v| .{ .integer = v } else |err| err,
-        .bulk_string => if (protocol.readBulkAlloc(&reply, allocator)) |v| .{ .bulk_string = v } else |err| err,
-    };
-    return result catch |err| switch (err) {
-        error.RedisError => .{ .redis_error = {} },
-        else => |e| e,
+    if (try reply.peekError()) |message| return .{ .err = try allocator.dupe(u8, message) };
+    return switch (kind) {
+        .ok => {
+            try protocol.readOk(&reply);
+            return .ok;
+        },
+        .integer => .{ .integer = try reply.readInteger() },
+        .boolean => .{ .boolean = try reply.readInteger() != 0 },
+        .ok_or_nil => .{ .boolean = try protocol.readOkOrNil(&reply) },
+        .float => .{ .float = try protocol.readFloatOrNull(&reply) },
+        .string => .{ .string = try protocol.readBulkAlloc(&reply, allocator) },
     };
 }
 
@@ -112,34 +126,31 @@ fn skipReplies(self: *Pipeline, count: usize) !void {
 // --- Command queueing ---
 
 pub fn set(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
-    try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{} }, .simple_string);
+    try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{} }, .ok);
 }
 
-/// The result is `.integer`, 1 if the value was set and 0 if not, like
-/// `hsetnx`.
 pub fn setnx(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
     try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{"NX"} }, .ok_or_nil);
 }
 
-/// The result is `.integer`, 1 if the value was set and 0 if not.
 pub fn setxx(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
     try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{"XX"} }, .ok_or_nil);
 }
 
 pub fn setget(self: *Pipeline, key: []const u8, value: []const u8, expiry: Connection.Expiry) !void {
-    try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{"GET"} }, .bulk_string);
+    try self.queueWith(protocol.writeSet, .{ key, value, expiry, &.{"GET"} }, .string);
 }
 
 pub fn get(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "GET", key }, .bulk_string);
+    try self.queue(&.{ "GET", key }, .string);
 }
 
 pub fn mset(self: *Pipeline, pairs: []const Connection.KeyValue) !void {
-    try self.queueWith(protocol.writePairs, .{ "MSET", pairs }, .simple_string);
+    try self.queueWith(protocol.writePairs, .{ "MSET", pairs }, .ok);
 }
 
 pub fn msetnx(self: *Pipeline, pairs: []const Connection.KeyValue) !void {
-    try self.queueWith(protocol.writePairs, .{ "MSETNX", pairs }, .integer);
+    try self.queueWith(protocol.writePairs, .{ "MSETNX", pairs }, .boolean);
 }
 
 pub fn append(self: *Pipeline, key: []const u8, value: []const u8) !void {
@@ -151,23 +162,22 @@ pub fn strlen(self: *Pipeline, key: []const u8) !void {
 }
 
 pub fn getdel(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "GETDEL", key }, .bulk_string);
+    try self.queue(&.{ "GETDEL", key }, .string);
 }
 
-/// The new value is returned as a string, `Result.bulk_string`.
 pub fn incrbyfloat(self: *Pipeline, key: []const u8, delta: f64) !void {
     var delta_buf: [32]u8 = undefined;
-    try self.queue(&.{ "INCRBYFLOAT", key, protocol.formatFloat(&delta_buf, delta) }, .bulk_string);
+    try self.queue(&.{ "INCRBYFLOAT", key, protocol.formatFloat(&delta_buf, delta) }, .float);
 }
 
 pub fn getex(self: *Pipeline, key: []const u8, expiry: Connection.Expiry) !void {
-    try self.queueWith(protocol.writeGetex, .{ key, expiry }, .bulk_string);
+    try self.queueWith(protocol.writeGetex, .{ key, expiry }, .string);
 }
 
 pub fn getrange(self: *Pipeline, key: []const u8, start: i64, end: i64) !void {
     var start_buf: [20]u8 = undefined;
     var end_buf: [20]u8 = undefined;
-    try self.queue(&.{ "GETRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }, .bulk_string);
+    try self.queue(&.{ "GETRANGE", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&end_buf, end) }, .string);
 }
 
 pub fn setrange(self: *Pipeline, key: []const u8, offset: usize, value: []const u8) !void {
@@ -177,7 +187,7 @@ pub fn setrange(self: *Pipeline, key: []const u8, offset: usize, value: []const 
 
 pub fn copy(self: *Pipeline, source: []const u8, destination: []const u8, opts: Connection.CopyOpts) !void {
     const args: []const []const u8 = if (opts.replace) &.{ "COPY", source, destination, "REPLACE" } else &.{ "COPY", source, destination };
-    try self.queue(args, .integer);
+    try self.queue(args, .boolean);
 }
 
 pub fn expiretime(self: *Pipeline, key: []const u8) !void {
@@ -215,7 +225,7 @@ pub fn decrby(self: *Pipeline, key: []const u8, delta: i64) !void {
 pub fn expire(self: *Pipeline, key: []const u8, seconds: u32) !void {
     var seconds_buf: [32]u8 = undefined;
     const seconds_str = std.fmt.bufPrint(&seconds_buf, "{d}", .{seconds}) catch unreachable;
-    try self.queue(&.{ "EXPIRE", key, seconds_str }, .integer);
+    try self.queue(&.{ "EXPIRE", key, seconds_str }, .boolean);
 }
 
 pub fn ttl(self: *Pipeline, key: []const u8) !void {
@@ -236,16 +246,16 @@ fn keysCommand(self: *Pipeline, name: []const u8, keys: []const []const u8) !voi
 
 pub fn pexpire(self: *Pipeline, key: []const u8, milliseconds: i64) !void {
     var ms_buf: [20]u8 = undefined;
-    try self.queue(&.{ "PEXPIRE", key, protocol.formatInt(&ms_buf, milliseconds) }, .integer);
+    try self.queue(&.{ "PEXPIRE", key, protocol.formatInt(&ms_buf, milliseconds) }, .boolean);
 }
 
 pub fn expireat(self: *Pipeline, key: []const u8, unix_seconds: i64) !void {
     var time_buf: [20]u8 = undefined;
-    try self.queue(&.{ "EXPIREAT", key, protocol.formatInt(&time_buf, unix_seconds) }, .integer);
+    try self.queue(&.{ "EXPIREAT", key, protocol.formatInt(&time_buf, unix_seconds) }, .boolean);
 }
 
 pub fn persist(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "PERSIST", key }, .integer);
+    try self.queue(&.{ "PERSIST", key }, .boolean);
 }
 
 pub fn pttl(self: *Pipeline, key: []const u8) !void {
@@ -253,17 +263,17 @@ pub fn pttl(self: *Pipeline, key: []const u8) !void {
 }
 
 pub fn rename(self: *Pipeline, key: []const u8, new_key: []const u8) !void {
-    try self.queue(&.{ "RENAME", key, new_key }, .simple_string);
+    try self.queue(&.{ "RENAME", key, new_key }, .ok);
 }
 
 pub fn renamenx(self: *Pipeline, key: []const u8, new_key: []const u8) !void {
-    try self.queue(&.{ "RENAMENX", key, new_key }, .integer);
+    try self.queue(&.{ "RENAMENX", key, new_key }, .boolean);
 }
 
 // --- Hash commands ---
 
 pub fn hget(self: *Pipeline, key: []const u8, field: []const u8) !void {
-    try self.queue(&.{ "HGET", key, field }, .bulk_string);
+    try self.queue(&.{ "HGET", key, field }, .string);
 }
 
 pub fn hset(self: *Pipeline, key: []const u8, field: []const u8, value: []const u8) !void {
@@ -279,21 +289,20 @@ pub fn hdel(self: *Pipeline, key: []const u8, fields: []const []const u8) !void 
 }
 
 pub fn hexists(self: *Pipeline, key: []const u8, field: []const u8) !void {
-    try self.queue(&.{ "HEXISTS", key, field }, .integer);
+    try self.queue(&.{ "HEXISTS", key, field }, .boolean);
 }
 
 pub fn hlen(self: *Pipeline, key: []const u8) !void {
     try self.queue(&.{ "HLEN", key }, .integer);
 }
 
-/// The new value is returned as a string, `Result.bulk_string`.
 pub fn hincrbyfloat(self: *Pipeline, key: []const u8, field: []const u8, delta: f64) !void {
     var delta_buf: [32]u8 = undefined;
-    try self.queue(&.{ "HINCRBYFLOAT", key, field, protocol.formatFloat(&delta_buf, delta) }, .bulk_string);
+    try self.queue(&.{ "HINCRBYFLOAT", key, field, protocol.formatFloat(&delta_buf, delta) }, .float);
 }
 
 pub fn hsetnx(self: *Pipeline, key: []const u8, field: []const u8, value: []const u8) !void {
-    try self.queue(&.{ "HSETNX", key, field, value }, .integer);
+    try self.queue(&.{ "HSETNX", key, field, value }, .boolean);
 }
 
 pub fn hincrby(self: *Pipeline, key: []const u8, field: []const u8, delta: i64) !void {
@@ -317,11 +326,11 @@ fn keyListCommand(self: *Pipeline, name: []const u8, key: []const u8, items: []c
 }
 
 pub fn lpop(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "LPOP", key }, .bulk_string);
+    try self.queue(&.{ "LPOP", key }, .string);
 }
 
 pub fn rpop(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "RPOP", key }, .bulk_string);
+    try self.queue(&.{ "RPOP", key }, .string);
 }
 
 pub fn llen(self: *Pipeline, key: []const u8) !void {
@@ -329,7 +338,7 @@ pub fn llen(self: *Pipeline, key: []const u8) !void {
 }
 
 pub fn lmove(self: *Pipeline, source: []const u8, destination: []const u8, from: Connection.ListEnd, to: Connection.ListEnd) !void {
-    try self.queue(&.{ "LMOVE", source, destination, from.arg(), to.arg() }, .bulk_string);
+    try self.queue(&.{ "LMOVE", source, destination, from.arg(), to.arg() }, .string);
 }
 
 pub fn linsert(self: *Pipeline, key: []const u8, position: Connection.InsertPosition, pivot: []const u8, element: []const u8) !void {
@@ -338,12 +347,12 @@ pub fn linsert(self: *Pipeline, key: []const u8, position: Connection.InsertPosi
 
 pub fn lindex(self: *Pipeline, key: []const u8, index: i64) !void {
     var index_buf: [20]u8 = undefined;
-    try self.queue(&.{ "LINDEX", key, protocol.formatInt(&index_buf, index) }, .bulk_string);
+    try self.queue(&.{ "LINDEX", key, protocol.formatInt(&index_buf, index) }, .string);
 }
 
 pub fn lset(self: *Pipeline, key: []const u8, index: i64, element: []const u8) !void {
     var index_buf: [20]u8 = undefined;
-    try self.queue(&.{ "LSET", key, protocol.formatInt(&index_buf, index), element }, .simple_string);
+    try self.queue(&.{ "LSET", key, protocol.formatInt(&index_buf, index), element }, .ok);
 }
 
 pub fn lrem(self: *Pipeline, key: []const u8, count: i64, element: []const u8) !void {
@@ -354,7 +363,7 @@ pub fn lrem(self: *Pipeline, key: []const u8, count: i64, element: []const u8) !
 pub fn ltrim(self: *Pipeline, key: []const u8, start: i64, stop: i64) !void {
     var start_buf: [20]u8 = undefined;
     var stop_buf: [20]u8 = undefined;
-    try self.queue(&.{ "LTRIM", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }, .simple_string);
+    try self.queue(&.{ "LTRIM", key, protocol.formatInt(&start_buf, start), protocol.formatInt(&stop_buf, stop) }, .ok);
 }
 
 // --- Set commands ---
@@ -372,19 +381,19 @@ pub fn scard(self: *Pipeline, key: []const u8) !void {
 }
 
 pub fn sismember(self: *Pipeline, key: []const u8, member: []const u8) !void {
-    try self.queue(&.{ "SISMEMBER", key, member }, .integer);
+    try self.queue(&.{ "SISMEMBER", key, member }, .boolean);
 }
 
 pub fn smove(self: *Pipeline, source: []const u8, destination: []const u8, member: []const u8) !void {
-    try self.queue(&.{ "SMOVE", source, destination, member }, .integer);
+    try self.queue(&.{ "SMOVE", source, destination, member }, .boolean);
 }
 
 pub fn srandmember(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "SRANDMEMBER", key }, .bulk_string);
+    try self.queue(&.{ "SRANDMEMBER", key }, .string);
 }
 
 pub fn spop(self: *Pipeline, key: []const u8) !void {
-    try self.queue(&.{ "SPOP", key }, .bulk_string);
+    try self.queue(&.{ "SPOP", key }, .string);
 }
 
 // --- Sorted set commands ---
@@ -397,16 +406,13 @@ pub fn zrem(self: *Pipeline, key: []const u8, members: []const []const u8) !void
     try self.keyListCommand("ZREM", key, members);
 }
 
-/// The score is returned as a string, `Result.bulk_string`, null if the
-/// member isn't in the sorted set.
 pub fn zscore(self: *Pipeline, key: []const u8, member: []const u8) !void {
-    try self.queue(&.{ "ZSCORE", key, member }, .bulk_string);
+    try self.queue(&.{ "ZSCORE", key, member }, .float);
 }
 
-/// The new score is returned as a string, `Result.bulk_string`.
 pub fn zincrby(self: *Pipeline, key: []const u8, member: []const u8, delta: f64) !void {
     var delta_buf: [32]u8 = undefined;
-    try self.queue(&.{ "ZINCRBY", key, protocol.formatFloat(&delta_buf, delta), member }, .bulk_string);
+    try self.queue(&.{ "ZINCRBY", key, protocol.formatFloat(&delta_buf, delta), member }, .float);
 }
 
 pub fn zcard(self: *Pipeline, key: []const u8) !void {
@@ -422,11 +428,11 @@ pub fn zcount(self: *Pipeline, key: []const u8, min: f64, max: f64) !void {
 // --- Server commands ---
 
 pub fn ping(self: *Pipeline) !void {
-    try self.queue(&.{"PING"}, .simple_string);
+    try self.queue(&.{"PING"}, .ok);
 }
 
 pub fn flushdb(self: *Pipeline) !void {
-    try self.queue(&.{"FLUSHDB"}, .simple_string);
+    try self.queue(&.{"FLUSHDB"}, .ok);
 }
 
 pub fn dbsize(self: *Pipeline) !void {
@@ -438,21 +444,24 @@ pub fn dbsize(self: *Pipeline) !void {
 /// Send all queued commands and read their replies.
 ///
 /// The results are allocated from `allocator` and owned by the caller. With
-/// an arena, free the arena. Otherwise use `freeResults`.
+/// an arena, free the arena. Otherwise use `freeResults`. A command that the
+/// server rejected gets `.err` with the error message.
 ///
 /// If reading a reply fails with an error that leaves the connection in step,
 /// such as running out of memory, the remaining replies are skipped and the
 /// error is returned. The commands were still executed, and the connection
 /// and the pipeline can be used again.
 pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
-    const count = self.pending_len;
+    const count = self.pending.items.len;
     if (self.conn.broken) {
-        self.pending_len = 0;
+        self.clearPending();
         return error.ConnectionBroken;
     }
     self.checkOwner();
     // From here on, the replies are read or the connection is broken.
-    self.pending_len = 0;
+    var kinds = self.pending;
+    self.pending = .empty;
+    defer kinds.deinit(self.conn.gpa);
     self.conn.pipelined = 0;
 
     self.conn.writer().flush() catch |err| return self.conn.writeFailed(err);
@@ -469,8 +478,8 @@ pub fn exec(self: *Pipeline, allocator: Allocator) ![]Result {
         allocator.free(results);
     }
 
-    for (self.pending_buf[0..count], results) |resp_type, *result| {
-        result.* = self.readResult(resp_type, allocator) catch |err| {
+    for (kinds.items, results) |kind, *result| {
+        result.* = self.readResult(kind, allocator) catch |err| {
             // The reply that failed was skipped by its deinit.
             if (!self.conn.broken) try self.skipReplies(count - done - 1);
             return err;
@@ -489,8 +498,9 @@ pub fn freeResults(allocator: Allocator, results: []Result) void {
 
 fn freeValues(allocator: Allocator, results: []const Result) void {
     for (results) |result| switch (result) {
-        .bulk_string => |value| if (value) |v| allocator.free(v),
-        .ok, .integer, .redis_error => {},
+        .string => |value| if (value) |v| allocator.free(v),
+        .err => |message| allocator.free(message),
+        .ok, .integer, .boolean, .float => {},
     };
 }
 
@@ -521,8 +531,8 @@ test "pipeline set + get" {
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[1]));
 
     // GET results
-    try std.testing.expectEqualStrings("value1", results[2].bulk_string.?);
-    try std.testing.expectEqualStrings("value2", results[3].bulk_string.?);
+    try std.testing.expectEqualStrings("value1", results[2].string.?);
+    try std.testing.expectEqualStrings("value2", results[3].string.?);
 }
 
 test "pipeline multiple incr" {
@@ -571,9 +581,9 @@ test "pipeline mixed commands" {
 
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
     try std.testing.expectEqual(101, results[1].integer);
-    try std.testing.expectEqualStrings("101", results[2].bulk_string.?);
+    try std.testing.expectEqualStrings("101", results[2].string.?);
     try std.testing.expectEqual(1, results[3].integer);
-    try std.testing.expect(results[4].bulk_string == null);
+    try std.testing.expect(results[4].string == null);
 }
 
 test "pipeline list commands" {
@@ -601,13 +611,13 @@ test "pipeline list commands" {
     try std.testing.expectEqual(3, results[0].integer);
     try std.testing.expectEqual(4, results[1].integer);
     try std.testing.expectEqual(4, results[2].integer);
-    try std.testing.expectEqualStrings("z", results[3].bulk_string.?);
+    try std.testing.expectEqualStrings("z", results[3].string.?);
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[4]));
     try std.testing.expectEqual(1, results[5].integer);
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[6]));
-    try std.testing.expectEqualStrings("y", results[7].bulk_string.?);
-    try std.testing.expectEqualStrings("b", results[8].bulk_string.?);
-    try std.testing.expectEqual(null, results[9].bulk_string);
+    try std.testing.expectEqualStrings("y", results[7].string.?);
+    try std.testing.expectEqualStrings("b", results[8].string.?);
+    try std.testing.expectEqual(null, results[9].string);
 }
 
 test "pipeline key and set commands" {
@@ -635,17 +645,17 @@ test "pipeline key and set commands" {
     defer arena.deinit();
     const results = try pipe.exec(arena.allocator());
 
-    try std.testing.expectEqual(1, results[0].integer);
-    try std.testing.expectEqual(1, results[1].integer);
+    try std.testing.expect(results[0].boolean);
+    try std.testing.expect(results[1].boolean);
     try std.testing.expectEqual(-1, results[2].integer);
-    try std.testing.expectEqual(1, results[3].integer);
+    try std.testing.expect(results[3].boolean);
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[4]));
-    try std.testing.expectEqual(1, results[5].integer);
+    try std.testing.expect(results[5].boolean);
     try std.testing.expectEqual(2, results[6].integer);
     try std.testing.expectEqual(1, results[7].integer);
     try std.testing.expectEqual(1, results[8].integer);
-    try std.testing.expectEqual(1, results[9].integer);
-    try std.testing.expectEqualStrings("x", results[10].bulk_string.?);
+    try std.testing.expect(results[9].boolean);
+    try std.testing.expectEqualStrings("x", results[10].string.?);
     try std.testing.expectEqual(1, results[11].integer);
 }
 
@@ -673,16 +683,16 @@ test "pipeline string commands" {
     const results = try pipe.exec(arena.allocator());
 
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
-    try std.testing.expectEqual(0, results[1].integer);
+    try std.testing.expect(!results[1].boolean);
     try std.testing.expectEqual(3, results[2].integer);
     try std.testing.expectEqual(3, results[3].integer);
-    try std.testing.expectEqualStrings("c", results[4].bulk_string.?);
-    try std.testing.expect(results[5].bulk_string != null);
-    try std.testing.expectEqual(1, results[6].integer);
-    try std.testing.expectEqualStrings("1.5", results[7].bulk_string.?);
-    try std.testing.expectEqual(0, results[8].integer);
-    try std.testing.expectEqual(1, results[9].integer);
-    try std.testing.expectEqualStrings("abcd", results[10].bulk_string.?);
+    try std.testing.expectEqualStrings("c", results[4].string.?);
+    try std.testing.expectEqual(0.5, results[5].float.?);
+    try std.testing.expect(results[6].boolean);
+    try std.testing.expectEqual(1.5, results[7].float.?);
+    try std.testing.expect(!results[8].boolean);
+    try std.testing.expect(results[9].boolean);
+    try std.testing.expectEqualStrings("abcd", results[10].string.?);
     _ = try conn.del(&.{"pipe_str_float"});
 }
 
@@ -705,8 +715,8 @@ test "pipeline sorted set commands" {
     const results = try pipe.exec(arena.allocator());
 
     try std.testing.expectEqual(2, results[0].integer);
-    try std.testing.expectEqualStrings("1.5", results[1].bulk_string.?);
-    try std.testing.expectEqual(null, results[2].bulk_string);
+    try std.testing.expectEqual(1.5, results[1].float.?);
+    try std.testing.expectEqual(null, results[2].float);
     try std.testing.expectEqual(2, results[3].integer);
     try std.testing.expectEqual(1, results[4].integer);
     try std.testing.expectEqual(1, results[5].integer);
@@ -737,16 +747,16 @@ test "pipeline misc commands" {
     defer arena.deinit();
     const results = try pipe.exec(arena.allocator());
 
-    try std.testing.expectEqualStrings("hello", results[0].bulk_string.?);
+    try std.testing.expectEqualStrings("hello", results[0].string.?);
     try std.testing.expect(results[1].integer > 0);
     try std.testing.expectEqual(-2, results[2].integer);
-    try std.testing.expectEqualStrings("el", results[3].bulk_string.?);
+    try std.testing.expectEqualStrings("el", results[3].string.?);
     try std.testing.expectEqual(6, results[4].integer);
-    try std.testing.expectEqual(1, results[5].integer);
-    try std.testing.expectEqualStrings("a", results[6].bulk_string.?);
+    try std.testing.expect(results[5].boolean);
+    try std.testing.expectEqualStrings("a", results[6].string.?);
     try std.testing.expectEqual(3, results[7].integer);
-    try std.testing.expectEqualStrings("m", results[8].bulk_string.?);
-    try std.testing.expectEqual(1, results[9].integer);
+    try std.testing.expectEqualStrings("m", results[8].string.?);
+    try std.testing.expect(results[9].boolean);
     _ = try conn.del(&.{ "pipe_misc_a", "pipe_misc_b", "pipe_misc_list", "pipe_misc_set2" });
 }
 
@@ -769,30 +779,44 @@ test "pipeline error handling" {
     try std.testing.expectEqual(3, results.len);
 
     try std.testing.expectEqual(.ok, std.meta.activeTag(results[0]));
-    try std.testing.expectEqual(.redis_error, std.meta.activeTag(results[1]));
-    try std.testing.expectEqualStrings("not_a_number", results[2].bulk_string.?);
+    try std.testing.expectStringStartsWith(results[1].err, "ERR value is not an integer");
+    try std.testing.expectEqualStrings("not_a_number", results[2].string.?);
 }
 
-test "pipeline rejects a command over the limit without sending it" {
+test "a command that can't be recorded isn't sent" {
     var conn: Connection = undefined;
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("pipe_limit", "value", .none);
+    const gpa = conn.gpa;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    conn.gpa = failing.allocator();
+    defer conn.gpa = gpa;
 
     var pipe = Pipeline.init(&conn, null);
-    for (0..max_commands) |_| try pipe.incr("pipe_limit_counter");
-    try std.testing.expectError(error.TooManyCommands, pipe.ping());
+    defer pipe.deinit();
+    try std.testing.expectError(error.OutOfMemory, pipe.ping());
+    try std.testing.expect(!conn.broken);
+    try std.testing.expectEqual(0, conn.writer().buffered().len);
+    conn.gpa = gpa;
+    try conn.ping();
+}
 
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
+test "pipeline with many commands" {
+    var conn: Connection = undefined;
+    try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
+    defer conn.close();
+    _ = try conn.del(&.{"pipe_many"});
 
-    const results = try pipe.exec(arena.allocator());
-    try std.testing.expectEqual(max_commands, results.len);
+    var pipe = Pipeline.init(&conn, null);
+    defer pipe.deinit();
+    for (0..1000) |_| try pipe.incr("pipe_many");
 
-    // No reply from the rejected command is left on the connection.
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("value", (try conn.getBuf(&buf, "pipe_limit")).?);
+    const results = try pipe.exec(std.testing.allocator);
+    defer freeResults(std.testing.allocator, results);
+    try std.testing.expectEqual(1000, results.len);
+    for (results, 1..) |result, i| try std.testing.expectEqual(@as(i64, @intCast(i)), result.integer);
+    _ = try conn.del(&.{"pipe_many"});
 }
 
 test "a failed write while queueing leaves the connection broken, not stuck" {
@@ -834,6 +858,7 @@ test "pipeline out of memory skips the remaining replies" {
     defer conn.close();
 
     try conn.set("pipe_oom", "value", .none);
+    try conn.set("pipe_oom_text", "text", .none);
 
     // Fail each allocation in turn. Every failure must free what was already
     // read and leave the connection and the pipeline usable.
@@ -844,21 +869,23 @@ test "pipeline out of memory skips the remaining replies" {
         var pipe = Pipeline.init(&conn, null);
         try pipe.get("pipe_oom");
         try pipe.incr("pipe_oom_counter");
+        try pipe.incr("pipe_oom_text");
         try pipe.get("pipe_oom");
 
         if (pipe.exec(failing.allocator())) |results| {
             defer freeResults(failing.allocator(), results);
-            try std.testing.expectEqualStrings("value", results[0].bulk_string.?);
-            try std.testing.expectEqualStrings("value", results[2].bulk_string.?);
+            try std.testing.expectEqualStrings("value", results[0].string.?);
+            try std.testing.expectStringStartsWith(results[2].err, "ERR");
+            try std.testing.expectEqualStrings("value", results[3].string.?);
             break;
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             try std.testing.expect(!conn.broken);
             try std.testing.expectEqual(0, conn.pipelined);
-            try std.testing.expectEqual(0, pipe.pending_len);
+            try std.testing.expectEqual(0, pipe.pending.items.len);
             try conn.ping();
         }
     }
-    // The results slice and both values were allocated.
-    try std.testing.expectEqual(3, fail_index);
+    // The results slice, both values and the error message were allocated.
+    try std.testing.expectEqual(4, fail_index);
 }
