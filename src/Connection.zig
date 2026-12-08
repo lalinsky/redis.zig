@@ -1088,6 +1088,25 @@ fn blockingPopAlloc(self: *Connection, name: []const u8, allocator: Allocator, k
     return self.commandWaiting(protocol.writeBlockingPop, .{ name, keys, timeout }, blockingWait(timeout), protocol.readKeyValueAlloc, .{allocator});
 }
 
+/// BLPOP key [key ...] timeout - Like `blpop`, but the key and the element
+/// are copied into `buf`, one after the other
+///
+/// Returns `error.ValueTooLarge` if they don't fit together. As with `blpop`,
+/// the element is lost then.
+pub fn blpopBuf(self: *Connection, buf: []u8, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.blockingPopBuf("BLPOP", buf, keys, timeout);
+}
+
+/// BRPOP key [key ...] timeout - Like `brpop`, but the key and the element
+/// are copied into `buf`; see `blpopBuf`
+pub fn brpopBuf(self: *Connection, buf: []u8, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.blockingPopBuf("BRPOP", buf, keys, timeout);
+}
+
+fn blockingPopBuf(self: *Connection, name: []const u8, buf: []u8, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.commandWaiting(protocol.writeBlockingPop, .{ name, keys, timeout }, blockingWait(timeout), protocol.readKeyValueBuf, .{buf});
+}
+
 /// LMOVE source destination LEFT|RIGHT LEFT|RIGHT - Move an element from
 /// one end of `source` to an end of `destination`, and return it borrowed
 /// from the read buffer, null if `source` is empty
@@ -1124,6 +1143,13 @@ pub fn blmoveAlloc(self: *Connection, allocator: Allocator, source: []const u8, 
     var timeout_buf: [32]u8 = undefined;
     const args: []const []const u8 = &.{ "BLMOVE", source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) };
     return self.commandWaiting(protocol.writeCommand, .{args}, blockingWait(timeout), protocol.readBulkAlloc, .{allocator});
+}
+
+/// BLMOVE - Like `blmove`, with the element copied into `buf`
+pub fn blmoveBuf(self: *Connection, buf: []u8, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !?[]u8 {
+    var timeout_buf: [32]u8 = undefined;
+    const args: []const []const u8 = &.{ "BLMOVE", source, destination, from.arg(), to.arg(), protocol.formatTimeout(&timeout_buf, timeout) };
+    return self.commandWaiting(protocol.writeCommand, .{args}, blockingWait(timeout), protocol.readBulkBuf, .{buf});
 }
 
 /// LINSERT key BEFORE|AFTER pivot element - Insert an element before or
@@ -2142,6 +2168,14 @@ test "blpop and brpop" {
         defer std.testing.allocator.free(popped.value);
         try std.testing.expectEqualStrings("y", popped.value);
     }
+    {
+        _ = try conn.rpush("blpop_b", &.{"z"});
+        var buf: [16]u8 = undefined;
+        const popped = (try conn.blpopBuf(&buf, &.{"blpop_b"}, .fromSeconds(1))).?;
+        try std.testing.expectEqualStrings("blpop_b", popped.key);
+        try std.testing.expectEqualStrings("z", popped.value);
+        try std.testing.expectEqual(null, try conn.brpopBuf(&buf, &.{"blpop_b"}, .zero));
+    }
 
     // Times out with nothing to pop.
     const start = std.Io.Clock.awake.now(std.testing.io);
@@ -2366,12 +2400,16 @@ test "lmove, blmove, linsert, lpos, smove and srandmember" {
         try std.testing.expectEqual(null, moved.value);
     }
     try std.testing.expectEqual(null, try conn.blmoveAlloc(std.testing.allocator, "move_src", "move_dst", .left, .left, .zero));
+    try std.testing.expectEqual(null, try conn.blmoveBuf(&buf, "move_src", "move_dst", .left, .left, .zero));
     {
         // The element comes from move_dst itself: rotate it.
         var moved = try conn.blmove("move_dst", "move_dst", .right, .left, null);
         defer moved.deinit();
         try std.testing.expectEqualStrings("a", moved.value.?);
     }
+    // Rotate it there and back.
+    try std.testing.expectEqualStrings("a", (try conn.blmoveBuf(&buf, "move_dst", "move_dst", .left, .right, null)).?);
+    try std.testing.expectEqualStrings("a", (try conn.blmoveBuf(&buf, "move_dst", "move_dst", .right, .left, null)).?);
     // move_dst: a b c
     try std.testing.expectEqual(0, try conn.lpos("move_dst", "a"));
     try std.testing.expectEqual(2, try conn.lpos("move_dst", "c"));

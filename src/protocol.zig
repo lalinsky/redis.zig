@@ -447,6 +447,16 @@ pub fn readKeyValueAlloc(reply: *Reply, allocator: Allocator) (Reply.Error || er
     return .{ .key = key, .value = value };
 }
 
+/// A key and a value, copied one after the other into `buf`, or null for
+/// nil. If they don't fit together, returns `error.ValueTooLarge`.
+pub fn readKeyValueBuf(reply: *Reply, buf: []u8) Reply.Error!?KeyValue {
+    const len = try reply.readArray() orelse return null;
+    if (len != 2) return error.UnexpectedType;
+    const key = try reply.readStringBuf(buf) orelse return error.UnexpectedType;
+    const value = try reply.readStringBuf(buf[key.len..]) orelse return error.UnexpectedType;
+    return .{ .key = key, .value = value };
+}
+
 /// A status reply such as +OK. Its text is not needed.
 pub fn readOk(reply: *Reply) Reply.Error!void {
     _ = try reply.readStatus();
@@ -633,6 +643,32 @@ test "readKeyValue" {
 
     reply = Reply.init(&reader);
     try std.testing.expectError(error.UnexpectedType, readKeyValue(&reply));
+    try reply.finish();
+
+    reply = Reply.init(&reader);
+    try std.testing.expectEqual(7, try reply.readInteger());
+}
+
+test "readKeyValueBuf" {
+    var reader: std.Io.Reader = .fixed("*2\r\n$4\r\nlist\r\n$1\r\nx\r\n*-1\r\n*2\r\n$4\r\nlist\r\n$2\r\nxy\r\n*2\r\n$4\r\nlist\r\n$1\r\nz\r\n:7\r\n");
+    var buf: [6]u8 = undefined;
+    var reply = Reply.init(&reader);
+    const kv = (try readKeyValueBuf(&reply, &buf)).?;
+    try std.testing.expectEqualStrings("list", kv.key);
+    try std.testing.expectEqualStrings("x", kv.value);
+    try reply.finish();
+
+    reply = Reply.init(&reader);
+    try std.testing.expectEqual(null, try readKeyValueBuf(&reply, &buf));
+
+    // The key fits, but not the value after it.
+    reply = Reply.init(&reader);
+    try std.testing.expectError(error.ValueTooLarge, readKeyValueBuf(&reply, buf[0..5]));
+    try reply.finish();
+
+    // Not even the key fits.
+    reply = Reply.init(&reader);
+    try std.testing.expectError(error.ValueTooLarge, readKeyValueBuf(&reply, buf[0..3]));
     try reply.finish();
 
     reply = Reply.init(&reader);
