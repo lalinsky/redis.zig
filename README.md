@@ -247,9 +247,9 @@ buffer.
 - `lpush(key, elements)`, `rpush(key, elements)` - Add elements to the start or end of a list
 - `lpop(key)`, `rpop(key)` - Remove and return the first or last element, also as `lpopAlloc`/`lpopBuf` and so on
 - `lpopCount(key, count)`, `rpopCount(key, count)` - Remove and iterate over up to `count` elements
-- `blpop(keys, timeout)`, `brpop(keys, timeout)` - Like `lpop`/`rpop` on the first non-empty list, waiting up to `timeout`; returns the key and the element, also as `blpopAlloc`/`brpopAlloc`
+- `blpop(keys, timeout)`, `brpop(keys, timeout)` - Like `lpop`/`rpop` on the first non-empty list, waiting up to `timeout`; returns the key and the element, also as `blpopAlloc`/`blpopBuf` and so on
 - `lmove(source, destination, from, to)` - Move an element between ends of lists (`redis.ListEnd`), also as `lmoveAlloc`/`lmoveBuf`
-- `blmove(source, destination, from, to, timeout)` - Like `lmove`, waiting for an element, also as `blmoveAlloc`
+- `blmove(source, destination, from, to, timeout)` - Like `lmove`, waiting for an element, also as `blmoveAlloc`/`blmoveBuf`
 - `linsert(key, position, pivot, element)` - Insert an element before or after another (`redis.InsertPosition`)
 - `lpos(key, element)` - Get the index of an element
 - `llen(key)` - Get the length of a list

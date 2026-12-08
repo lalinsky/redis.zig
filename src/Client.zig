@@ -775,6 +775,14 @@ pub fn brpopAlloc(self: *Client, allocator: Allocator, keys: []const []const u8,
     return self.run(Connection.brpopAlloc, .{ allocator, keys, timeout });
 }
 
+pub fn blpopBuf(self: *Client, buf: []u8, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.run(Connection.blpopBuf, .{ buf, keys, timeout });
+}
+
+pub fn brpopBuf(self: *Client, buf: []u8, keys: []const []const u8, timeout: ?std.Io.Duration) !?KeyValue {
+    return self.run(Connection.brpopBuf, .{ buf, keys, timeout });
+}
+
 /// See `Connection.lmove`. The result holds a pooled connection until
 /// `deinit`.
 pub fn lmove(self: *Client, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd) !BorrowedString {
@@ -798,6 +806,10 @@ pub fn blmove(self: *Client, source: []const u8, destination: []const u8, from: 
 
 pub fn blmoveAlloc(self: *Client, allocator: Allocator, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !?[]u8 {
     return self.run(Connection.blmoveAlloc, .{ allocator, source, destination, from, to, timeout });
+}
+
+pub fn blmoveBuf(self: *Client, buf: []u8, source: []const u8, destination: []const u8, from: ListEnd, to: ListEnd, timeout: ?std.Io.Duration) !?[]u8 {
+    return self.run(Connection.blmoveBuf, .{ buf, source, destination, from, to, timeout });
 }
 
 pub fn linsert(self: *Client, key: []const u8, position: InsertPosition, pivot: []const u8, element: []const u8) !i64 {
