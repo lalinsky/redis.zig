@@ -142,6 +142,9 @@ pub const Options = struct {
     /// again, so this is off by default. Blocking commands such as BLPOP
     /// are never retried after a read timeout.
     retry_read_timeouts: bool = false,
+    /// See `Connection.Options.log_error_replies`. A reply that is retried,
+    /// such as LOADING, is logged each time.
+    log_error_replies: bool = false,
 };
 
 // Re-export types for convenience
@@ -192,6 +195,7 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
             .username = options.username,
             .password = options.password,
             .tls = tls_context,
+            .log_error_replies = options.log_error_replies,
         },
     };
 

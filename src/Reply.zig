@@ -38,6 +38,8 @@ remaining: usize = 1,
 pending: ?usize = null,
 /// Set when an error left the reply in an unknown state.
 broken: bool = false,
+/// The message of the error reply read last; see `lastError`.
+last_error: ?[]const u8 = null,
 conn: ?*Connection = null,
 pool: ?*Pool = null,
 
@@ -115,6 +117,7 @@ pub fn done(self: *const Reply) bool {
 /// This may refill the read buffer, so it invalidates borrowed strings like
 /// any other call on the cursor.
 pub fn peekKind(self: *Reply) Error!Kind {
+    self.last_error = null;
     if (self.broken) return error.ProtocolError;
     if (self.remaining == 0) return error.EndOfReply;
     self.settle() catch |err| return self.fail(err);
@@ -140,13 +143,22 @@ pub fn peekError(self: *Reply) Error!?[]const u8 {
     return line[1 .. line.len - 2];
 }
 
+/// The message of the error reply the last call returned as
+/// `error.RedisError`, such as `readInteger` or `readString`, or null after
+/// any other call. It's valid until the next call on the cursor. Pair reads
+/// (`readStringPair`) and `readValue` don't set it; use `peekError` to see
+/// an error before reading it.
+pub fn lastError(self: *const Reply) ?[]const u8 {
+    return self.last_error;
+}
+
 /// Read the header of an array and return the number of items that
 /// follow, or null for a nil array. Read the items one by one after it.
 pub fn readArray(self: *Reply) Error!?usize {
     return switch (try self.nextHeader()) {
         .array => |len| len,
         .nil_array => null,
-        .err => error.RedisError,
+        .err => |message| self.redisError(message),
         else => |header| self.unexpected(header),
     };
 }
@@ -163,7 +175,7 @@ pub fn readString(self: *Reply) Error!?[]const u8 {
         .bulk_string => |len| try self.borrowBody(len),
         .simple_string => |s| s,
         .nil_string => null,
-        .err => error.RedisError,
+        .err => |message| self.redisError(message),
         else => |header| self.unexpected(header),
     };
 }
@@ -176,6 +188,8 @@ pub fn readString(self: *Reply) Error!?[]const u8 {
 /// both unread, so they can be read with `readStringAlloc` instead. After
 /// any other error that leaves the cursor in step, both are consumed.
 pub fn readStringPair(self: *Reply) Error![2][]const u8 {
+    // Skipping the rest of the pair may move the message.
+    errdefer self.last_error = null;
     try self.checkPairFits();
     const first = self.readString() catch |err| return self.pairFailed(Error, err);
     const a = first orelse return self.pairFailed(Error, error.UnexpectedType);
@@ -187,6 +201,8 @@ pub fn readStringPair(self: *Reply) Error![2][]const u8 {
 /// value. Neither may be nil. After an error that leaves the cursor in step,
 /// both are consumed.
 pub fn readStringPairAlloc(self: *Reply, allocator: Allocator) (Error || error{OutOfMemory})![2][]u8 {
+    // Skipping the rest of the pair may move the message.
+    errdefer self.last_error = null;
     const E = Error || error{OutOfMemory};
     const first = self.readStringAlloc(allocator) catch |err| return self.pairFailed(E, err);
     const a = first orelse return self.pairFailed(E, error.UnexpectedType);
@@ -223,7 +239,7 @@ pub fn readStringBuf(self: *Reply, buf: []u8) Error!?[]u8 {
             return buf[0..s.len];
         },
         .nil_string => null,
-        .err => error.RedisError,
+        .err => |message| self.redisError(message),
         else => |header| self.unexpected(header),
     };
 }
@@ -242,7 +258,7 @@ pub fn readStringAlloc(self: *Reply, allocator: Allocator) (Error || error{OutOf
             return buf;
         },
         .nil_string => null,
-        .err => error.RedisError,
+        .err => |message| self.redisError(message),
         else => |header| self.unexpected(header),
     };
 }
@@ -251,7 +267,7 @@ pub fn readStringAlloc(self: *Reply, allocator: Allocator) (Error || error{OutOf
 pub fn readInteger(self: *Reply) Error!i64 {
     return switch (try self.nextHeader()) {
         .integer => |n| n,
-        .err => error.RedisError,
+        .err => |message| self.redisError(message),
         else => |header| self.unexpected(header),
     };
 }
@@ -260,9 +276,16 @@ pub fn readInteger(self: *Reply) Error!i64 {
 pub fn readStatus(self: *Reply) Error![]const u8 {
     return switch (try self.nextHeader()) {
         .simple_string => |s| s,
-        .err => error.RedisError,
+        .err => |message| self.redisError(message),
         else => |header| self.unexpected(header),
     };
+}
+
+/// Return `error.RedisError` for an error reply, keeping its message for
+/// `lastError`.
+fn redisError(self: *Reply, message: []const u8) Error {
+    self.last_error = message;
+    return error.RedisError;
 }
 
 /// Skip the rest of a value of the wrong type, so the error consumes the
@@ -277,6 +300,7 @@ fn unexpected(self: *Reply, header: Header) Error {
 
 /// Skip one value, including all items of an array.
 pub fn skipValue(self: *Reply) Error!void {
+    self.last_error = null;
     if (self.remaining == 0) return error.EndOfReply;
     try self.skipTo(self.remaining - 1);
 }
@@ -327,6 +351,7 @@ fn readValueInner(self: *Reply, allocator: Allocator) (Error || error{OutOfMemor
 /// Read the next header. A bulk string's body is marked to be discarded,
 /// unless the caller reads it.
 fn nextHeader(self: *Reply) Error!Header {
+    self.last_error = null;
     if (self.broken) return error.ProtocolError;
     if (self.remaining == 0) return error.EndOfReply;
     return self.readHeader() catch |err| self.fail(err);
@@ -376,6 +401,7 @@ fn borrowBody(self: *Reply, len: usize) Error![]const u8 {
 /// Return `error.ValueTooLarge`, without consuming anything, if the next
 /// value is a string longer than `max`. The header line is only peeked.
 fn checkFits(self: *Reply, max: usize) Error!void {
+    self.last_error = null;
     if (self.broken) return error.ProtocolError;
     if (self.remaining == 0) return error.EndOfReply;
     self.settle() catch |err| return self.fail(err);
@@ -395,6 +421,7 @@ fn checkFits(self: *Reply, max: usize) Error!void {
 /// are buffered, so reading the second can't move the first. Anything
 /// malformed is left for the reads to report.
 fn checkPairFits(self: *Reply) Error!void {
+    self.last_error = null;
     if (self.broken) return error.ProtocolError;
     if (self.remaining < 2) return;
     self.settle() catch |err| return self.fail(err);
@@ -431,6 +458,8 @@ fn peekLine(self: *Reply, start: usize) Error!?usize {
 
 /// Discard the rest of the last bulk string and check its terminator.
 fn settle(self: *Reply) Error!void {
+    // Anything that reads on may refill the buffer the message is in.
+    self.last_error = null;
     const len = self.pending orelse return;
     try self.reader.discardAll(len);
     const crlf = try self.reader.take(2);
@@ -772,4 +801,61 @@ test "peekError" {
     reply = Reply.init(&reader);
     try std.testing.expectEqual(null, try reply.peekError());
     try std.testing.expectEqual(7, try reply.readInteger());
+}
+
+test "lastError" {
+    var reader: std.Io.Reader = .fixed("*7\r\n-WRONGTYPE wrong kind\r\n:1\r\n*1\r\n-ERR inner\r\n-ERR buf\r\n-ERR alloc\r\n*2\r\n:1\r\n-ERR nested\r\n-ERR last\r\n");
+    var reply = Reply.init(&reader);
+    _ = try reply.readArray();
+    try std.testing.expectEqual(null, reply.lastError());
+    try std.testing.expectError(error.RedisError, reply.readInteger());
+    try std.testing.expectEqualStrings("WRONGTYPE wrong kind", reply.lastError().?);
+    try std.testing.expectEqual(1, try reply.readInteger());
+    try std.testing.expectEqual(null, reply.lastError());
+    // An error skipped inside a value isn't reported.
+    try std.testing.expectError(error.UnexpectedType, reply.readInteger());
+    try std.testing.expectEqual(null, reply.lastError());
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.RedisError, reply.readStringBuf(&buf));
+    try std.testing.expectEqualStrings("ERR buf", reply.lastError().?);
+    try std.testing.expectEqual(.err, try reply.peekKind());
+    try std.testing.expectEqual(null, reply.lastError());
+    try std.testing.expectError(error.RedisError, reply.readStringAlloc(std.testing.allocator));
+    try std.testing.expectEqualStrings("ERR alloc", reply.lastError().?);
+    // readValue returns the error in the value instead.
+    const value = try reply.readValue(std.testing.allocator);
+    defer value.deinit(std.testing.allocator);
+    try std.testing.expectEqual(null, reply.lastError());
+    try std.testing.expectError(error.RedisError, reply.readString());
+    try std.testing.expectEqualStrings("ERR last", reply.lastError().?);
+    // A call that reads nothing clears it too.
+    try std.testing.expectError(error.EndOfReply, reply.readString());
+    try std.testing.expectEqual(null, reply.lastError());
+    try std.testing.expect(reply.done());
+}
+
+test "lastError is cleared after a pair read" {
+    var reader: std.Io.Reader = .fixed("*4\r\n-ERR first\r\n$1\r\nx\r\n$1\r\nx\r\n-ERR second\r\n");
+    var reply = Reply.init(&reader);
+    _ = try reply.readArray();
+    try std.testing.expectError(error.RedisError, reply.readStringPair());
+    try std.testing.expectEqual(null, reply.lastError());
+    try std.testing.expectError(error.RedisError, reply.readStringPair());
+    try std.testing.expectEqual(null, reply.lastError());
+    try std.testing.expect(reply.done());
+}
+
+test "lastError after the buffer refills" {
+    // The second message moves to the start of the buffer.
+    var buffer: [16]u8 = undefined;
+    var reader: std.testing.Reader = .init(&buffer, &.{
+        .{ .buffer = "*2\r\n-ERR one\r\n" },
+        .{ .buffer = "-ERR two\r\n" },
+    });
+    var reply = Reply.init(&reader.interface);
+    _ = try reply.readArray();
+    try std.testing.expectError(error.RedisError, reply.readInteger());
+    try std.testing.expectEqualStrings("ERR one", reply.lastError().?);
+    try std.testing.expectError(error.RedisError, reply.readInteger());
+    try std.testing.expectEqualStrings("ERR two", reply.lastError().?);
 }
