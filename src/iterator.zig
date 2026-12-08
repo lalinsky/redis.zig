@@ -26,12 +26,12 @@ pub fn Iterator(comptime Item: type) type {
         const is_pair = Item == FieldValue or Item == MemberScore;
 
         /// The type `nextAlloc` returns: `Item` with the strings owned by
-        /// the caller. Pairs have a `deinit` that frees them.
+        /// the caller.
         pub const OwnedItem = switch (Item) {
             []const u8 => []u8,
             ?[]const u8 => ?[]u8,
-            FieldValue => FieldValue.Owned,
-            MemberScore => MemberScore.Owned,
+            FieldValue => FieldValue,
+            MemberScore => MemberScore,
             else => @compileError("redis: unsupported iterator item " ++ @typeName(Item)),
         };
 
@@ -198,7 +198,8 @@ test "iterate over pairs" {
     try std.testing.expectEqualStrings("a", first.field);
     try std.testing.expectEqualStrings("1", first.value);
     const second = (try it.nextAlloc(std.testing.allocator)).?;
-    defer second.deinit(std.testing.allocator);
+    defer std.testing.allocator.free(second.field);
+    defer std.testing.allocator.free(second.value);
     try std.testing.expectEqualStrings("b", second.field);
     try std.testing.expectEqualStrings("2", second.value);
     try std.testing.expectEqual(null, try it.next());
@@ -214,7 +215,7 @@ test "iterate over members and scores" {
     try std.testing.expectEqualStrings("a", first.member);
     try std.testing.expectEqual(1.5, first.score);
     const second = (try it.nextAlloc(std.testing.allocator)).?;
-    defer second.deinit(std.testing.allocator);
+    defer std.testing.allocator.free(second.member);
     try std.testing.expectEqualStrings("b", second.member);
     try std.testing.expectEqual(-std.math.inf(f64), second.score);
     try std.testing.expectError(error.InvalidCharacter, it.nextAlloc(std.testing.allocator));
