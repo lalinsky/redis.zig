@@ -490,6 +490,10 @@ pub fn mget(self: *Client, keys: []const []const u8) !iterator.NullableStringIte
     return self.run(Connection.mget, .{keys});
 }
 
+pub fn mgetAlloc(self: *Client, allocator: Allocator, keys: []const []const u8) ![]?[]u8 {
+    return self.run(Connection.mgetAlloc, .{ allocator, keys });
+}
+
 pub fn mset(self: *Client, pairs: []const KeyValue) !void {
     return self.run(Connection.mset, .{pairs});
 }
@@ -686,10 +690,18 @@ pub fn hgetall(self: *Client, key: []const u8) !iterator.FieldValueIterator {
     return self.run(Connection.hgetall, .{key});
 }
 
+pub fn hgetallAlloc(self: *Client, allocator: Allocator, key: []const u8) ![]FieldValue {
+    return self.run(Connection.hgetallAlloc, .{ allocator, key });
+}
+
 /// See `Connection.hkeys`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn hkeys(self: *Client, key: []const u8) !iterator.StringIterator {
     return self.run(Connection.hkeys, .{key});
+}
+
+pub fn hkeysAlloc(self: *Client, allocator: Allocator, key: []const u8) ![][]u8 {
+    return self.run(Connection.hkeysAlloc, .{ allocator, key });
 }
 
 /// See `Connection.hvals`. The iterator holds a pooled connection until
@@ -698,10 +710,18 @@ pub fn hvals(self: *Client, key: []const u8) !iterator.StringIterator {
     return self.run(Connection.hvals, .{key});
 }
 
+pub fn hvalsAlloc(self: *Client, allocator: Allocator, key: []const u8) ![][]u8 {
+    return self.run(Connection.hvalsAlloc, .{ allocator, key });
+}
+
 /// See `Connection.hmget`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn hmget(self: *Client, key: []const u8, fields: []const []const u8) !iterator.NullableStringIterator {
     return self.run(Connection.hmget, .{ key, fields });
+}
+
+pub fn hmgetAlloc(self: *Client, allocator: Allocator, key: []const u8, fields: []const []const u8) ![]?[]u8 {
+    return self.run(Connection.hmgetAlloc, .{ allocator, key, fields });
 }
 
 // --- List commands ---
@@ -748,10 +768,18 @@ pub fn lpopCount(self: *Client, key: []const u8, count: usize) !iterator.StringI
     return self.run(Connection.lpopCount, .{ key, count });
 }
 
+pub fn lpopCountAlloc(self: *Client, allocator: Allocator, key: []const u8, count: usize) ![][]u8 {
+    return self.run(Connection.lpopCountAlloc, .{ allocator, key, count });
+}
+
 /// See `Connection.rpopCount`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn rpopCount(self: *Client, key: []const u8, count: usize) !iterator.StringIterator {
     return self.run(Connection.rpopCount, .{ key, count });
+}
+
+pub fn rpopCountAlloc(self: *Client, allocator: Allocator, key: []const u8, count: usize) ![][]u8 {
+    return self.run(Connection.rpopCountAlloc, .{ allocator, key, count });
 }
 
 /// See `Connection.blpop`. The result holds a pooled connection until
@@ -830,6 +858,10 @@ pub fn lrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.S
     return self.run(Connection.lrange, .{ key, start, stop });
 }
 
+pub fn lrangeAlloc(self: *Client, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![][]u8 {
+    return self.run(Connection.lrangeAlloc, .{ allocator, key, start, stop });
+}
+
 /// See `Connection.lindex`. The result holds a pooled connection until
 /// `deinit`.
 pub fn lindex(self: *Client, key: []const u8, index: i64) !BorrowedString {
@@ -880,10 +912,18 @@ pub fn smembers(self: *Client, key: []const u8) !iterator.StringIterator {
     return self.run(Connection.smembers, .{key});
 }
 
+pub fn smembersAlloc(self: *Client, allocator: Allocator, key: []const u8) ![][]u8 {
+    return self.run(Connection.smembersAlloc, .{ allocator, key });
+}
+
 /// See `Connection.sinter`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn sinter(self: *Client, keys: []const []const u8) !iterator.StringIterator {
     return self.run(Connection.sinter, .{keys});
+}
+
+pub fn sinterAlloc(self: *Client, allocator: Allocator, keys: []const []const u8) ![][]u8 {
+    return self.run(Connection.sinterAlloc, .{ allocator, keys });
 }
 
 /// See `Connection.sunion`. The iterator holds a pooled connection until
@@ -892,10 +932,18 @@ pub fn sunion(self: *Client, keys: []const []const u8) !iterator.StringIterator 
     return self.run(Connection.sunion, .{keys});
 }
 
+pub fn sunionAlloc(self: *Client, allocator: Allocator, keys: []const []const u8) ![][]u8 {
+    return self.run(Connection.sunionAlloc, .{ allocator, keys });
+}
+
 /// See `Connection.sdiff`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn sdiff(self: *Client, keys: []const []const u8) !iterator.StringIterator {
     return self.run(Connection.sdiff, .{keys});
+}
+
+pub fn sdiffAlloc(self: *Client, allocator: Allocator, keys: []const []const u8) ![][]u8 {
+    return self.run(Connection.sdiffAlloc, .{ allocator, keys });
 }
 
 pub fn smove(self: *Client, source: []const u8, destination: []const u8, member: []const u8) !bool {
@@ -920,6 +968,10 @@ pub fn srandmemberBuf(self: *Client, buf: []u8, key: []const u8) !?[]u8 {
 /// connection until `deinit`.
 pub fn srandmemberCount(self: *Client, key: []const u8, count: i64) !iterator.StringIterator {
     return self.run(Connection.srandmemberCount, .{ key, count });
+}
+
+pub fn srandmemberCountAlloc(self: *Client, allocator: Allocator, key: []const u8, count: i64) ![][]u8 {
+    return self.run(Connection.srandmemberCountAlloc, .{ allocator, key, count });
 }
 
 /// See `Connection.spop`. The result holds a pooled connection until
@@ -976,10 +1028,18 @@ pub fn zrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.S
     return self.run(Connection.zrange, .{ key, start, stop });
 }
 
+pub fn zrangeAlloc(self: *Client, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![][]u8 {
+    return self.run(Connection.zrangeAlloc, .{ allocator, key, start, stop });
+}
+
 /// See `Connection.zrangeWithScores`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrangeWithScores(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
     return self.run(Connection.zrangeWithScores, .{ key, start, stop });
+}
+
+pub fn zrangeWithScoresAlloc(self: *Client, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![]MemberScore {
+    return self.run(Connection.zrangeWithScoresAlloc, .{ allocator, key, start, stop });
 }
 
 /// See `Connection.zrevrange`. The iterator holds a pooled connection until
@@ -988,10 +1048,18 @@ pub fn zrevrange(self: *Client, key: []const u8, start: i64, stop: i64) !iterato
     return self.run(Connection.zrevrange, .{ key, start, stop });
 }
 
+pub fn zrevrangeAlloc(self: *Client, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![][]u8 {
+    return self.run(Connection.zrevrangeAlloc, .{ allocator, key, start, stop });
+}
+
 /// See `Connection.zrevrangeWithScores`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrevrangeWithScores(self: *Client, key: []const u8, start: i64, stop: i64) !iterator.MemberScoreIterator {
     return self.run(Connection.zrevrangeWithScores, .{ key, start, stop });
+}
+
+pub fn zrevrangeWithScoresAlloc(self: *Client, allocator: Allocator, key: []const u8, start: i64, stop: i64) ![]MemberScore {
+    return self.run(Connection.zrevrangeWithScoresAlloc, .{ allocator, key, start, stop });
 }
 
 /// See `Connection.zrangebyscore`. The iterator holds a pooled connection until
@@ -1000,10 +1068,18 @@ pub fn zrangebyscore(self: *Client, key: []const u8, min: f64, max: f64) !iterat
     return self.run(Connection.zrangebyscore, .{ key, min, max });
 }
 
+pub fn zrangebyscoreAlloc(self: *Client, allocator: Allocator, key: []const u8, min: f64, max: f64) ![][]u8 {
+    return self.run(Connection.zrangebyscoreAlloc, .{ allocator, key, min, max });
+}
+
 /// See `Connection.zrangebyscoreWithScores`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zrangebyscoreWithScores(self: *Client, key: []const u8, min: f64, max: f64) !iterator.MemberScoreIterator {
     return self.run(Connection.zrangebyscoreWithScores, .{ key, min, max });
+}
+
+pub fn zrangebyscoreWithScoresAlloc(self: *Client, allocator: Allocator, key: []const u8, min: f64, max: f64) ![]MemberScore {
+    return self.run(Connection.zrangebyscoreWithScoresAlloc, .{ allocator, key, min, max });
 }
 
 /// See `Connection.zpopmin`. The iterator holds a pooled connection until
@@ -1012,10 +1088,18 @@ pub fn zpopmin(self: *Client, key: []const u8, count: usize) !iterator.MemberSco
     return self.run(Connection.zpopmin, .{ key, count });
 }
 
+pub fn zpopminAlloc(self: *Client, allocator: Allocator, key: []const u8, count: usize) ![]MemberScore {
+    return self.run(Connection.zpopminAlloc, .{ allocator, key, count });
+}
+
 /// See `Connection.zpopmax`. The iterator holds a pooled connection until
 /// `deinit`.
 pub fn zpopmax(self: *Client, key: []const u8, count: usize) !iterator.MemberScoreIterator {
     return self.run(Connection.zpopmax, .{ key, count });
+}
+
+pub fn zpopmaxAlloc(self: *Client, allocator: Allocator, key: []const u8, count: usize) ![]MemberScore {
+    return self.run(Connection.zpopmaxAlloc, .{ allocator, key, count });
 }
 
 // --- Scan commands ---
@@ -1283,6 +1367,18 @@ test "Client commands with many keys" {
         var values = try client.mget(&keys);
         defer values.deinit();
         try std.testing.expectEqual(1000, values.remaining());
+    }
+    {
+        // A one-shot copy gives the connection back at once.
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const values = try client.mgetAlloc(arena.allocator(), &keys);
+        try std.testing.expectEqual(1000, values.len);
+        try std.testing.expect(client.pool.stats().idle > 0);
+
+        // So does an error reply.
+        try std.testing.expectError(error.RedisError, client.lrangeAlloc(arena.allocator(), keys[0], 0, -1));
+        try std.testing.expect(client.pool.stats().idle > 0);
     }
     try std.testing.expectEqual(1000, try client.del(&keys));
     try std.testing.expect(client.pool.stats().idle > 0);

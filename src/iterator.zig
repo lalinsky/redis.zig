@@ -101,6 +101,36 @@ pub fn Iterator(comptime Item: type) type {
                 else => unreachable,
             }
         }
+
+        /// Read the remaining items into a slice, copied into memory from
+        /// `allocator`, which is best an arena: each string is allocated on
+        /// its own. On an error, nothing stays allocated, and `deinit` skips
+        /// the items not read yet.
+        pub fn collectAlloc(self: *Self, allocator: Allocator) (Reply.Error || error{OutOfMemory})![]OwnedItem {
+            const items = try allocator.alloc(OwnedItem, self.remaining());
+            var done: usize = 0;
+            errdefer {
+                for (items[0..done]) |item| freeItem(allocator, item);
+                allocator.free(items);
+            }
+            while (done < items.len) : (done += 1) {
+                items[done] = (try self.nextAlloc(allocator)).?;
+            }
+            return items;
+        }
+
+        fn freeItem(allocator: Allocator, item: OwnedItem) void {
+            switch (Item) {
+                []const u8 => allocator.free(item),
+                ?[]const u8 => if (item) |s| allocator.free(s),
+                FieldValue => {
+                    allocator.free(item.field);
+                    allocator.free(item.value);
+                },
+                MemberScore => allocator.free(item.member),
+                else => unreachable,
+            }
+        }
     };
 }
 
@@ -220,6 +250,62 @@ test "iterate over members and scores" {
     try std.testing.expectEqual(-std.math.inf(f64), second.score);
     try std.testing.expectError(error.InvalidCharacter, it.nextAlloc(std.testing.allocator));
     try std.testing.expectEqual(null, try it.next());
+}
+
+test "collect the items" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var reader: std.Io.Reader = .fixed("*3\r\n$1\r\na\r\n$-1\r\n$2\r\nbc\r\n*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n*0\r\n");
+    {
+        var it: NullableStringIterator = try .init(.init(&reader));
+        defer it.deinit();
+        _ = try it.next();
+        const items = try it.collectAlloc(arena.allocator());
+        try std.testing.expectEqual(2, items.len);
+        try std.testing.expectEqual(null, items[0]);
+        try std.testing.expectEqualStrings("bc", items[1].?);
+    }
+    {
+        var it: FieldValueIterator = try .init(.init(&reader));
+        defer it.deinit();
+        const items = try it.collectAlloc(arena.allocator());
+        try std.testing.expectEqual(2, items.len);
+        try std.testing.expectEqualStrings("b", items[1].field);
+        try std.testing.expectEqualStrings("2", items[1].value);
+    }
+    {
+        var it: StringIterator = try .init(.init(&reader));
+        defer it.deinit();
+        const items = try it.collectAlloc(arena.allocator());
+        try std.testing.expectEqual(0, items.len);
+    }
+}
+
+test "collecting frees everything after an error and stays in step" {
+    const data = "*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n:7\r\n";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var reader: std.Io.Reader = .fixed(data);
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var it: FieldValueIterator = try .init(.init(&reader));
+        const result = it.collectAlloc(failing.allocator());
+        it.deinit();
+        // The next reply is read in step either way.
+        var next_reply: Reply = .init(&reader);
+        try std.testing.expectEqual(7, try next_reply.readInteger());
+        const items = result catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        for (items) |item| {
+            failing.allocator().free(item.field);
+            failing.allocator().free(item.value);
+        }
+        failing.allocator().free(items);
+        break;
+    }
+    // Every allocation was tried, and failed once, before collecting worked.
+    try std.testing.expectEqual(5, fail_index);
 }
 
 test "scan page" {

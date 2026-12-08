@@ -179,6 +179,21 @@ while (try it.next()) |pair| {
   that weren't read, so you can stop at any point. On `Client`, other
   commands meanwhile use other connections from the pool.
 
+Each of these commands also has an `Alloc` form that reads all the items
+into a slice and gives the connection back at once:
+
+```zig
+var arena: std.heap.ArenaAllocator = .init(allocator);
+defer arena.deinit();
+const fields = try client.hgetallAlloc(arena.allocator(), "user:1");
+```
+
+What an `Alloc` form returns is allocated from the allocator you pass and
+belongs to you. A single string, as from `getAlloc`, is one allocation
+that you can free yourself. A result made of many strings, such as a slice
+from `hgetallAlloc` or a pair from `blpopAlloc`, allocates each string on
+its own, so read it into an arena and free the arena.
+
 ### Read Buffer Size
 
 Borrowed values (`get`, `hget`, iterator `next()`, `Reply.readString`) are
@@ -195,7 +210,7 @@ buffer.
 ### String Commands
 
 - `get(key)`, `getAlloc(allocator, key)`, `getBuf(buf, key)` - Get the value of a key
-- `mget(keys)` - Iterate over the values of keys, null for a missing key
+- `mget(keys)` - Iterate over the values of keys, null for a missing key, also as `mgetAlloc`
 - `set(key, value, expiry)` - Set the string value of a key
   - `expiry` is a `redis.Expiry`: `.none`, `.keep_ttl`, `.{ .in = duration }` or `.{ .at = timestamp }`
 - `setnx(key, value, expiry)`, `setxx(key, value, expiry)` - Set the value only if the key doesn't exist, or only if it does; returns whether it was set
@@ -237,23 +252,23 @@ buffer.
 - `hsetnx(key, field, value)` - Set a hash field, only if it doesn't exist
 - `hincrby(key, field, delta)` - Increment the integer value of a hash field
 - `hincrbyfloat(key, field, delta)` - Increment the float value of a hash field
-- `hgetall(key)` - Iterate over the fields and values of a hash
-- `hkeys(key)` - Iterate over the field names of a hash
-- `hvals(key)` - Iterate over the values of a hash
-- `hmget(key, fields)` - Iterate over the values of hash fields, null for a missing field
+- `hgetall(key)` - Iterate over the fields and values of a hash, also as `hgetallAlloc`
+- `hkeys(key)` - Iterate over the field names of a hash, also as `hkeysAlloc`
+- `hvals(key)` - Iterate over the values of a hash, also as `hvalsAlloc`
+- `hmget(key, fields)` - Iterate over the values of hash fields, null for a missing field, also as `hmgetAlloc`
 
 ### List Commands
 
 - `lpush(key, elements)`, `rpush(key, elements)` - Add elements to the start or end of a list
 - `lpop(key)`, `rpop(key)` - Remove and return the first or last element, also as `lpopAlloc`/`lpopBuf` and so on
-- `lpopCount(key, count)`, `rpopCount(key, count)` - Remove and iterate over up to `count` elements
+- `lpopCount(key, count)`, `rpopCount(key, count)` - Remove and iterate over up to `count` elements, also as `lpopCountAlloc`/`rpopCountAlloc`
 - `blpop(keys, timeout)`, `brpop(keys, timeout)` - Like `lpop`/`rpop` on the first non-empty list, waiting up to `timeout`; returns the key and the element, also as `blpopAlloc`/`blpopBuf` and so on
 - `lmove(source, destination, from, to)` - Move an element between ends of lists (`redis.ListEnd`), also as `lmoveAlloc`/`lmoveBuf`
 - `blmove(source, destination, from, to, timeout)` - Like `lmove`, waiting for an element, also as `blmoveAlloc`/`blmoveBuf`
 - `linsert(key, position, pivot, element)` - Insert an element before or after another (`redis.InsertPosition`)
 - `lpos(key, element)` - Get the index of an element
 - `llen(key)` - Get the length of a list
-- `lrange(key, start, stop)` - Iterate over a range of elements
+- `lrange(key, start, stop)` - Iterate over a range of elements, also as `lrangeAlloc`
 - `lindex(key, index)` - Get an element by its index, also as `lindexAlloc`/`lindexBuf`
 - `lset(key, index, element)` - Set an element by its index
 - `lrem(key, count, element)` - Remove elements equal to `element`
@@ -268,11 +283,11 @@ reply up to their timeout plus 10 seconds, whatever the `read_timeout`.
 - `sadd(key, members)`, `srem(key, members)` - Add or remove members of a set
 - `scard(key)` - Get the number of members of a set
 - `sismember(key, member)` - Determine if a value is a member of a set
-- `smembers(key)` - Iterate over the members of a set
-- `sinter(keys)`, `sunion(keys)`, `sdiff(keys)` - Iterate over the intersection, union or difference of sets
+- `smembers(key)` - Iterate over the members of a set, also as `smembersAlloc`
+- `sinter(keys)`, `sunion(keys)`, `sdiff(keys)` - Iterate over the intersection, union or difference of sets, also as `sinterAlloc` and so on
 - `smove(source, destination, member)` - Move a member between sets
 - `srandmember(key)` - Get a random member, also as `srandmemberAlloc`/`srandmemberBuf`
-- `srandmemberCount(key, count)` - Iterate over random members
+- `srandmemberCount(key, count)` - Iterate over random members, also as `srandmemberCountAlloc`
 - `spop(key)` - Remove and return a random member, also as `spopAlloc`/`spopBuf`
 
 ### Sorted Set Commands
@@ -286,10 +301,10 @@ Scores are `f64`; `std.math.inf(f64)` works as an open end of a range.
 - `zcard(key)` - Get the number of members
 - `zcount(key, min, max)` - Count the members with a score in a range
 - `zrank(key, member)`, `zrevrank(key, member)` - Get the index of a member, from the lowest or highest score
-- `zrange(key, start, stop)`, `zrevrange(key, start, stop)` - Iterate over members by index
-- `zrangebyscore(key, min, max)` - Iterate over members by score
-- `zrangeWithScores`, `zrevrangeWithScores`, `zrangebyscoreWithScores` - The same, as `redis.MemberScore` pairs
-- `zpopmin(key, count)`, `zpopmax(key, count)` - Remove and iterate over the members with the lowest or highest scores
+- `zrange(key, start, stop)`, `zrevrange(key, start, stop)` - Iterate over members by index, also as `zrangeAlloc`/`zrevrangeAlloc`
+- `zrangebyscore(key, min, max)` - Iterate over members by score, also as `zrangebyscoreAlloc`
+- `zrangeWithScores`, `zrevrangeWithScores`, `zrangebyscoreWithScores` - The same, as `redis.MemberScore` pairs, also as `zrangeWithScoresAlloc` and so on
+- `zpopmin(key, count)`, `zpopmax(key, count)` - Remove and iterate over the members with the lowest or highest scores, also as `zpopminAlloc`/`zpopmaxAlloc`
 
 ### Scanning
 
