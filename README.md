@@ -78,6 +78,22 @@ isn't retried. The client keeps references to `username` and `password`, so
 they have to stay valid until `deinit`. Without TLS, the password is sent in
 cleartext.
 
+### Database
+
+To use a database other than 0, pass its index in the options. Each
+connection sends SELECT right after connecting:
+
+```zig
+var client = try redis.Client.init(allocator, io, "localhost:6379", .{
+    .database = 2,
+});
+```
+
+An index the server rejects, such as one past its `databases` setting (16
+by default), or anything but 0 on a cluster, returns
+`error.InvalidDatabase`, which isn't retried. A `Connection` takes the same
+option.
+
 ### TLS
 
 TLS support isn't built by default, because it adds a C cryptography
@@ -479,8 +495,8 @@ at most 1 s (`min_retry_backoff`, `max_retry_backoff`). A broken connection isn'
 retried once the reply has started, since the command has run. Neither is
 a read timeout, since a slow server may still be running the command
 (`retry_read_timeouts` turns that on, except for blocking commands), a
-canceled task, a rejected password, `error.PoolTimeout`, a TLS error or a
-pipeline.
+canceled task, a rejected password or database, `error.PoolTimeout`, a
+TLS error or a pipeline.
 
 If the connection breaks after the server got the command but before the
 reply arrived, the server may have run it, and a retry runs it again. An

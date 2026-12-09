@@ -122,6 +122,12 @@ pub const Options = struct {
     /// take commands for now, such as too many clients, is
     /// `error.RedisError`.
     password: ?[]const u8 = null,
+    /// The database to use, selected with SELECT right after connecting
+    /// (and AUTH). A rejected SELECT, such as an index past the server's
+    /// `databases` setting (16 by default), or anything but 0 in cluster
+    /// mode, is `error.InvalidDatabase`. An error that says the server
+    /// can't take commands for now is `error.RedisError`.
+    database: u32 = 0,
     /// Connect over TLS, with what the context loaded. It has to stay valid
     /// until `connect` returns.
     tls: ?*const TlsContext = null,
@@ -318,6 +324,10 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
         try self.auth(options.username, password);
         self.used = false;
     }
+    if (options.database != 0) {
+        try self.select(options.database);
+        self.used = false;
+    }
 }
 
 /// What replies are read from: ztls's reader on a TLS connection, or the
@@ -366,6 +376,19 @@ fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
     defer r.deinit();
     if (try r.peekError()) |message| {
         if (classifyErrorReply(message) == .none) return error.AuthenticationFailed;
+    }
+    try protocol.readOk(&r);
+}
+
+/// SELECT index - Switch the connection to another database. An error reply
+/// is `error.InvalidDatabase`, unless it says the server can't take
+/// commands for now (`error.RedisError`).
+fn select(self: *Connection, database: u32) !void {
+    var index_buf: [20]u8 = undefined;
+    var r = try self.send(&.{ "SELECT", protocol.formatInt(&index_buf, database) });
+    defer r.deinit();
+    if (try r.peekError()) |message| {
+        if (classifyErrorReply(message) == .none) return error.InvalidDatabase;
     }
     try protocol.readOk(&r);
 }
@@ -1747,6 +1770,36 @@ test "auth" {
     try conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{});
     defer conn.close();
     try std.testing.expectError(error.RedisError, conn.ping());
+}
+
+test "database" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var db0: Connection = undefined;
+    try db0.connect(gpa, io, "127.0.0.1", testing.node1, .{});
+    defer db0.close();
+    var db1: Connection = undefined;
+    try db1.connect(gpa, io, "127.0.0.1", testing.node1, .{ .database = 1 });
+    defer db1.close();
+
+    _ = try db0.del(&.{"database_key"});
+    try db1.set("database_key", "v", .none);
+    try std.testing.expectEqual(0, try db0.exists(&.{"database_key"}));
+    try std.testing.expectEqual(1, try db1.exists(&.{"database_key"}));
+    _ = try db1.del(&.{"database_key"});
+
+    // After AUTH.
+    {
+        var conn: Connection = undefined;
+        try conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{ .password = "secret", .database = 1 });
+        defer conn.close();
+        try conn.ping();
+    }
+    // An index past the server's `databases` fails the connect, without
+    // leaking anything.
+    var conn: Connection = undefined;
+    try std.testing.expectError(error.InvalidDatabase, conn.connect(gpa, io, "127.0.0.1", testing.node1, .{ .database = 1000 }));
 }
 
 test "commands with long lists" {
