@@ -400,8 +400,8 @@ fn select(self: *Connection, database: u32) !void {
     var r = try self.send(&.{ "SELECT", protocol.formatInt(&index_buf, database) });
     defer r.deinit();
     if (try r.peekError()) |message| {
-        const generic = Reply.errorFromMessage(message) == error.RedisError;
-        if (classifyErrorReply(message) == .none and generic) return error.InvalidDatabase;
+        const generic = std.mem.eql(u8, message, "ERR") or std.mem.startsWith(u8, message, "ERR ");
+        if (generic and classifyErrorReply(message) == .none) return error.InvalidDatabase;
     }
     try protocol.readOk(&r);
 }
@@ -1813,6 +1813,17 @@ test "database" {
     // leaking anything.
     var conn: Connection = undefined;
     try std.testing.expectError(error.InvalidDatabase, conn.connect(gpa, io, "127.0.0.1", testing.node1, .{ .database = 1000 }));
+}
+
+test "SELECT rejected with an unknown code isn't an invalid database" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{"-DENIED Redis is running in protected mode\r\n"}, .close });
+    defer serving.cancel(io) catch {};
+
+    var conn: Connection = undefined;
+    try std.testing.expectError(error.RedisError, conn.connect(std.testing.allocator, io, "127.0.0.1", server.port(), .{ .database = 1 }));
 }
 
 test "commands with long lists" {
