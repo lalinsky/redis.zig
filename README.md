@@ -489,9 +489,13 @@ starts with:
 | `NOPERM` | `error.NoPermission` |
 | `LOADING`, `BUSY`, `MASTERDOWN`, `TRYAGAIN`, `CLUSTERDOWN` | `error.ServerBusy` |
 | `UNBLOCKED` | `error.Unblocked` |
+| `DENIED` | `error.ProtectedMode` |
 | anything else, such as `ERR` | `error.RedisError` |
 
-They are `redis.ServerError`, and the connection stays usable after them.
+They are `redis.ServerError`, and the connection stays usable after them,
+except `error.ProtectedMode`: a server in protected mode, which takes
+commands only from its own machine, closes the connection after it. Set a
+password on the server, or change its `protected-mode` or `bind` setting.
 In a pipeline, `.err` has the message, and `redis.Reply.errorFromMessage`
 gives the error for it.
 
@@ -516,8 +520,8 @@ at most 1 s (`min_retry_backoff`, `max_retry_backoff`). A broken connection isn'
 retried once the reply has started, since the command has run. Neither is
 a read timeout, since a slow server may still be running the command
 (`retry_read_timeouts` turns that on, except for blocking commands), a
-canceled task, a rejected password or database, `error.PoolTimeout`, a
-TLS error or a pipeline.
+canceled task, a rejected password or database, `error.ProtectedMode`,
+`error.PoolTimeout`, a TLS error or a pipeline.
 
 If the connection breaks after the server got the command but before the
 reply arrived, the server may have run it, and a retry runs it again. An

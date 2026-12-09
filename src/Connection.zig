@@ -119,8 +119,8 @@ pub const Options = struct {
     username: ?[]const u8 = null,
     /// If set, the connection sends AUTH right after connecting. A rejected
     /// password or username, or a server without a password, is
-    /// `error.AuthenticationFailed`. Too many clients is
-    /// `error.RedisError`.
+    /// `error.AuthenticationFailed`. Other errors keep their own, such as
+    /// `error.ProtectedMode`, and too many clients is `error.RedisError`.
     password: ?[]const u8 = null,
     /// The database to use, selected with SELECT right after connecting
     /// (and AUTH). A rejected SELECT, such as an index past the server's
@@ -377,15 +377,17 @@ fn writeError(self: *const Connection) ?Error {
     return self.stream_writer.err;
 }
 
-/// AUTH [username] password - Authenticate the connection. An error reply
-/// is `error.AuthenticationFailed`, unless it says the server can't take
-/// more clients (`error.RedisError`).
+/// AUTH [username] password - Authenticate the connection. A WRONGPASS or
+/// generic ERR reply, such as from a server without a password, is
+/// `error.AuthenticationFailed`. Any other is its own error (see
+/// `Reply.ServerError`), such as `error.ProtectedMode`, or
+/// `error.RedisError` when the server can't take more clients.
 fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
     const args: []const []const u8 = if (username) |user| &.{ "AUTH", user, password } else &.{ "AUTH", password };
     var r = try self.send(args);
     defer r.deinit();
     if (try r.peekError()) |message| {
-        if (classifyErrorReply(message) == .none) return error.AuthenticationFailed;
+        if (isGenericError(message)) return error.AuthenticationFailed;
     }
     try protocol.readOk(&r);
 }
@@ -400,10 +402,16 @@ fn select(self: *Connection, database: u32) !void {
     var r = try self.send(&.{ "SELECT", protocol.formatInt(&index_buf, database) });
     defer r.deinit();
     if (try r.peekError()) |message| {
-        const generic = std.mem.eql(u8, message, "ERR") or std.mem.startsWith(u8, message, "ERR ");
-        if (generic and classifyErrorReply(message) == .none) return error.InvalidDatabase;
+        if (isGenericError(message)) return error.InvalidDatabase;
     }
     try protocol.readOk(&r);
+}
+
+/// Whether an error reply is a generic ERR about the command itself, not
+/// one with its own code or one saying the server can't take more clients.
+fn isGenericError(message: []const u8) bool {
+    const generic = std.mem.eql(u8, message, "ERR") or std.mem.startsWith(u8, message, "ERR ");
+    return generic and classifyErrorReply(message) == .none;
 }
 
 /// What an error reply says about sending the command again; see
@@ -1815,15 +1823,27 @@ test "database" {
     try std.testing.expectError(error.InvalidDatabase, conn.connect(gpa, io, "127.0.0.1", testing.node1, .{ .database = 1000 }));
 }
 
-test "SELECT rejected with an unknown code isn't an invalid database" {
+test "protected mode while connecting" {
     const io = std.testing.io;
     var server: testing.FakeServer = try .init(io);
     defer server.deinit(io);
-    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{"-DENIED Redis is running in protected mode\r\n"}, .close });
+    const S = struct {
+        fn serve(srv: *testing.FakeServer, _io: std.Io) !void {
+            // In reply to AUTH, then to SELECT.
+            try srv.serve(_io, &.{"-DENIED Redis is running in protected mode\r\n"}, .close);
+            try srv.serve(_io, &.{"-DENIED Redis is running in protected mode\r\n"}, .close);
+            // An unknown code in reply to SELECT isn't an invalid database.
+            try srv.serve(_io, &.{"-NOTDB something else\r\n"}, .close);
+        }
+    };
+    var serving = try io.concurrent(S.serve, .{ &server, io });
     defer serving.cancel(io) catch {};
 
+    const gpa = std.testing.allocator;
     var conn: Connection = undefined;
-    try std.testing.expectError(error.RedisError, conn.connect(std.testing.allocator, io, "127.0.0.1", server.port(), .{ .database = 1 }));
+    try std.testing.expectError(error.ProtectedMode, conn.connect(gpa, io, "127.0.0.1", server.port(), .{ .password = "secret" }));
+    try std.testing.expectError(error.ProtectedMode, conn.connect(gpa, io, "127.0.0.1", server.port(), .{ .database = 1 }));
+    try std.testing.expectError(error.RedisError, conn.connect(gpa, io, "127.0.0.1", server.port(), .{ .database = 1 }));
 }
 
 test "commands with long lists" {

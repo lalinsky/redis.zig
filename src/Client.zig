@@ -465,13 +465,13 @@ fn retry(self: *const Client, attempts: *usize, what: []const u8, err: anyerror)
 
 /// Whether `err` may go away on another attempt. A canceled task is never
 /// retried: `error.Canceled` is reported only once, so retrying would lose
-/// the cancelation. Neither is a rejected password or database, which would
-/// only be rejected again, nor a timeout waiting for a connection from the pool,
-/// which would only wait again, nor a TLS error, such as a rejected
-/// certificate or an alert from the server.
+/// the cancelation. Neither is a rejected password or database, or a server
+/// in protected mode, which would only be rejected again, nor a timeout
+/// waiting for a connection from the pool, which would only wait again, nor
+/// a TLS error, such as a rejected certificate or an alert from the server.
 fn retryable(err: anyerror) bool {
     return switch (err) {
-        error.Canceled, error.AuthenticationFailed, error.InvalidDatabase, error.PoolTimeout, error.TlsNotEnabled => false,
+        error.Canceled, error.AuthenticationFailed, error.InvalidDatabase, error.ProtectedMode, error.PoolTimeout, error.TlsNotEnabled => false,
         // A bug in the command, which would only happen again.
         error.WrongArgumentCount => false,
         else => !isTlsError(err),

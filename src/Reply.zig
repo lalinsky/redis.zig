@@ -79,6 +79,10 @@ pub const ServerError = error{
     /// server became a replica in a failover, by CLIENT UNBLOCK ... ERROR,
     /// or because the key it waited on changed type or was deleted.
     Unblocked,
+    /// DENIED: the server is in protected mode, and takes commands only
+    /// from its own machine until it has a password, or `protected-mode` or
+    /// `bind` is changed. The server closes the connection after it.
+    ProtectedMode,
 };
 
 /// The error for an error reply with `message`, such as
@@ -102,6 +106,7 @@ pub fn errorFromMessage(message: []const u8) ServerError {
         .{ "TRYAGAIN", error.ServerBusy },
         .{ "CLUSTERDOWN", error.ServerBusy },
         .{ "UNBLOCKED", error.Unblocked },
+        .{ "DENIED", error.ProtectedMode },
     };
     for (codes) |entry| {
         if (std.mem.eql(u8, code, entry[0])) return entry[1];
@@ -874,6 +879,7 @@ test "errorFromMessage" {
         .{ "TRYAGAIN Multiple keys request during rehashing of slot", error.ServerBusy },
         .{ "CLUSTERDOWN The cluster is down", error.ServerBusy },
         .{ "UNBLOCKED client unblocked via CLIENT UNBLOCK", error.Unblocked },
+        .{ "DENIED Redis is running in protected mode because protected mode is enabled and no password is set for the default user.", error.ProtectedMode },
         // A code without a message.
         .{ "TRYAGAIN", error.ServerBusy },
         // Generic errors, and codes that only start like known ones.
