@@ -43,8 +43,73 @@ last_error: ?[]const u8 = null,
 conn: ?*Connection = null,
 pool: ?*Pool = null,
 
-pub const Error = error{
+/// The error for an error reply, by the code its message starts with. The
+/// message itself is in `lastError`, `peekError` or a pipeline's `.err`.
+pub const ServerError = error{
+    /// Any other error reply, such as a generic `ERR`.
     RedisError,
+    /// WRONGTYPE: the key holds another kind of value, such as a list for
+    /// a string command.
+    WrongType,
+    /// OOM: the server reached `maxmemory` and refuses commands that would
+    /// use more.
+    ServerOutOfMemory,
+    /// READONLY: the server is a replica, which can't run writes, such as a
+    /// primary demoted by a failover.
+    ReadOnlyReplica,
+    /// MISCONF: saving to disk is failing, and the server refuses writes
+    /// until it works again.
+    WritesDisabled,
+    /// NOREPLICAS: fewer replicas are connected than `min-replicas-to-write`
+    /// asks for.
+    NotEnoughReplicas,
+    /// NOAUTH: the server has a password, and the connection didn't send it.
+    AuthenticationRequired,
+    /// WRONGPASS: the username or password is wrong.
+    AuthenticationFailed,
+    /// NOPERM: the ACL user isn't allowed to run the command, or to use the
+    /// key or channel.
+    NoPermission,
+    /// The server can't run commands for now: LOADING (loading its data),
+    /// BUSY (running a long script or function), MASTERDOWN (a replica that
+    /// lost its primary), TRYAGAIN or CLUSTERDOWN. `Client` retries all but
+    /// BUSY before returning it, since a script may run for a long time.
+    ServerBusy,
+    /// UNBLOCKED: a blocking command, such as BLPOP, was ended because the
+    /// server became a replica in a failover, by CLIENT UNBLOCK ... ERROR,
+    /// or because the key it waited on changed type or was deleted.
+    Unblocked,
+};
+
+/// The error for an error reply with `message`, such as
+/// `WRONGTYPE Operation against a key holding the wrong kind of value`.
+/// Pipeline results carry the message, and this tells what kind of error it
+/// is.
+pub fn errorFromMessage(message: []const u8) ServerError {
+    const code = message[0 .. std.mem.indexOfScalar(u8, message, ' ') orelse message.len];
+    const codes = [_]struct { []const u8, ServerError }{
+        .{ "WRONGTYPE", error.WrongType },
+        .{ "OOM", error.ServerOutOfMemory },
+        .{ "READONLY", error.ReadOnlyReplica },
+        .{ "MISCONF", error.WritesDisabled },
+        .{ "NOREPLICAS", error.NotEnoughReplicas },
+        .{ "NOAUTH", error.AuthenticationRequired },
+        .{ "WRONGPASS", error.AuthenticationFailed },
+        .{ "NOPERM", error.NoPermission },
+        .{ "LOADING", error.ServerBusy },
+        .{ "BUSY", error.ServerBusy },
+        .{ "MASTERDOWN", error.ServerBusy },
+        .{ "TRYAGAIN", error.ServerBusy },
+        .{ "CLUSTERDOWN", error.ServerBusy },
+        .{ "UNBLOCKED", error.Unblocked },
+    };
+    for (codes) |entry| {
+        if (std.mem.eql(u8, code, entry[0])) return entry[1];
+    }
+    return error.RedisError;
+}
+
+pub const Error = ServerError || error{
     ProtocolError,
     UnexpectedType,
     InvalidCharacter,
@@ -143,8 +208,8 @@ pub fn peekError(self: *Reply) Error!?[]const u8 {
     return line[1 .. line.len - 2];
 }
 
-/// The message of the error reply the last call returned as
-/// `error.RedisError`, such as `readInteger` or `readString`, or null after
+/// The message of the error reply the last call returned as an error (see
+/// `ServerError`), such as `readInteger` or `readString`, or null after
 /// any other call. It's valid until the next call on the cursor. Pair reads
 /// (`readStringPair`) and `readValue` don't set it; use `peekError` to see
 /// an error before reading it.
@@ -281,11 +346,11 @@ pub fn readStatus(self: *Reply) Error![]const u8 {
     };
 }
 
-/// Return `error.RedisError` for an error reply, keeping its message for
+/// Return the error for an error reply, keeping its message for
 /// `lastError`.
 fn redisError(self: *Reply, message: []const u8) Error {
     self.last_error = message;
-    return error.RedisError;
+    return errorFromMessage(message);
 }
 
 /// Skip the rest of a value of the wrong type, so the error consumes the
@@ -793,11 +858,39 @@ test "a length that doesn't fit in usize is an error" {
     try std.testing.expectError(expected, reply.readString());
 }
 
+test "errorFromMessage" {
+    const cases = [_]struct { []const u8, ServerError }{
+        .{ "WRONGTYPE Operation against a key holding the wrong kind of value", error.WrongType },
+        .{ "OOM command not allowed when used memory > 'maxmemory'.", error.ServerOutOfMemory },
+        .{ "READONLY You can't write against a read only replica.", error.ReadOnlyReplica },
+        .{ "MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk.", error.WritesDisabled },
+        .{ "NOREPLICAS Not enough good replicas to write.", error.NotEnoughReplicas },
+        .{ "NOAUTH Authentication required.", error.AuthenticationRequired },
+        .{ "WRONGPASS invalid username-password pair or user is disabled.", error.AuthenticationFailed },
+        .{ "NOPERM User alice has no permissions to run the 'get' command", error.NoPermission },
+        .{ "LOADING Redis is loading the dataset in memory", error.ServerBusy },
+        .{ "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.", error.ServerBusy },
+        .{ "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.", error.ServerBusy },
+        .{ "TRYAGAIN Multiple keys request during rehashing of slot", error.ServerBusy },
+        .{ "CLUSTERDOWN The cluster is down", error.ServerBusy },
+        .{ "UNBLOCKED client unblocked via CLIENT UNBLOCK", error.Unblocked },
+        // A code without a message.
+        .{ "TRYAGAIN", error.ServerBusy },
+        // Generic errors, and codes that only start like known ones.
+        .{ "ERR max number of clients reached", error.RedisError },
+        .{ "ERR unknown command 'X'", error.RedisError },
+        .{ "BUSYGROUP Consumer Group name already exists", error.RedisError },
+        .{ "NOSCRIPT No matching script.", error.RedisError },
+        .{ "", error.RedisError },
+    };
+    for (cases) |case| try std.testing.expectEqual(case[1], errorFromMessage(case[0]));
+}
+
 test "peekError" {
     var reader: std.Io.Reader = .fixed("-LOADING Redis is loading\r\n:7\r\n");
     var reply = Reply.init(&reader);
     try std.testing.expectEqualStrings("LOADING Redis is loading", (try reply.peekError()).?);
-    try std.testing.expectError(error.RedisError, reply.readInteger());
+    try std.testing.expectError(error.ServerBusy, reply.readInteger());
     reply = Reply.init(&reader);
     try std.testing.expectEqual(null, try reply.peekError());
     try std.testing.expectEqual(7, try reply.readInteger());
@@ -808,7 +901,7 @@ test "lastError" {
     var reply = Reply.init(&reader);
     _ = try reply.readArray();
     try std.testing.expectEqual(null, reply.lastError());
-    try std.testing.expectError(error.RedisError, reply.readInteger());
+    try std.testing.expectError(error.WrongType, reply.readInteger());
     try std.testing.expectEqualStrings("WRONGTYPE wrong kind", reply.lastError().?);
     try std.testing.expectEqual(1, try reply.readInteger());
     try std.testing.expectEqual(null, reply.lastError());

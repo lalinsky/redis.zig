@@ -119,26 +119,26 @@ pub const Options = struct {
     username: ?[]const u8 = null,
     /// If set, the connection sends AUTH right after connecting. A rejected
     /// password or username, or a server without a password, is
-    /// `error.AuthenticationFailed`. An error that says the server can't
-    /// take commands for now, such as too many clients, is
+    /// `error.AuthenticationFailed`. Too many clients is
     /// `error.RedisError`.
     password: ?[]const u8 = null,
     /// The database to use, selected with SELECT right after connecting
     /// (and AUTH). A rejected SELECT, such as an index past the server's
     /// `databases` setting (16 by default), or anything but 0 in cluster
-    /// mode, is `error.InvalidDatabase`. An error that says the server
-    /// can't take commands for now is `error.RedisError`.
+    /// mode, is `error.InvalidDatabase`. Other errors keep their own, such
+    /// as `error.ServerBusy` while a long script runs, or
+    /// `error.AuthenticationRequired` without a password.
     database: u32 = 0,
     /// Connect over TLS, with what the context loaded. It has to stay valid
     /// until `connect` returns.
     tls: ?*const TlsContext = null,
     /// Log the message of each command whose reply is an error, such as
     /// `WRONGTYPE Operation against a key holding the wrong kind of value`,
-    /// as a warning in the `.redis` scope. Commands return only
-    /// `error.RedisError`, so this is how to see what the server said. It
-    /// covers commands, `query` and AUTH while connecting, but not errors
-    /// inside an array reply or `Pipeline` replies, which carry the message
-    /// in `.err`.
+    /// as a warning in the `.redis` scope. Commands return only an error
+    /// (see `Reply.ServerError`), so this is how to see what the server
+    /// said. It covers commands, `query` and AUTH while connecting, but not
+    /// errors inside an array reply or `Pipeline` replies, which carry the
+    /// message in `.err`.
     log_error_replies: bool = false,
 };
 
@@ -379,7 +379,7 @@ fn writeError(self: *const Connection) ?Error {
 
 /// AUTH [username] password - Authenticate the connection. An error reply
 /// is `error.AuthenticationFailed`, unless it says the server can't take
-/// commands for now, such as with too many clients (`error.RedisError`).
+/// more clients (`error.RedisError`).
 fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
     const args: []const []const u8 = if (username) |user| &.{ "AUTH", user, password } else &.{ "AUTH", password };
     var r = try self.send(args);
@@ -390,17 +390,18 @@ fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
     try protocol.readOk(&r);
 }
 
-/// SELECT index - Switch the connection to another database. An error reply
-/// is `error.InvalidDatabase`, unless it says the server can't take
-/// commands for now (`error.RedisError`). That includes BUSY, which a server
-/// running a long script sends until the script ends.
+/// SELECT index - Switch the connection to another database. A generic ERR
+/// reply, such as for an index out of range, is `error.InvalidDatabase`.
+/// Any other is its own error (see `Reply.ServerError`), such as
+/// `error.ServerBusy` for BUSY, which a server running a long script sends
+/// until the script ends, or `error.AuthenticationRequired`.
 fn select(self: *Connection, database: u32) !void {
     var index_buf: [20]u8 = undefined;
     var r = try self.send(&.{ "SELECT", protocol.formatInt(&index_buf, database) });
     defer r.deinit();
     if (try r.peekError()) |message| {
-        const busy = std.mem.startsWith(u8, message, "BUSY ");
-        if (classifyErrorReply(message) == .none and !busy) return error.InvalidDatabase;
+        const generic = Reply.errorFromMessage(message) == error.RedisError;
+        if (classifyErrorReply(message) == .none and generic) return error.InvalidDatabase;
     }
     try protocol.readOk(&r);
 }
@@ -1747,12 +1748,12 @@ test "log_error_replies" {
 
     // Logs a warning, and returns the error as usual.
     try conn.set("log_error_replies", "x", .none);
-    try std.testing.expectError(error.RedisError, conn.llen("log_error_replies"));
+    try std.testing.expectError(error.WrongType, conn.llen("log_error_replies"));
     try std.testing.expectEqual(.none, conn.error_reply);
 
     var reply = try conn.query("LLEN", &.{"log_error_replies"});
     defer reply.deinit();
-    try std.testing.expectError(error.RedisError, reply.readInteger());
+    try std.testing.expectError(error.WrongType, reply.readInteger());
     try std.testing.expect(std.mem.startsWith(u8, reply.lastError().?, "WRONGTYPE "));
 }
 
@@ -1781,7 +1782,7 @@ test "auth" {
     // Without a password, the server rejects commands.
     try conn.connect(gpa, io, "127.0.0.1", testing.node_auth, .{});
     defer conn.close();
-    try std.testing.expectError(error.RedisError, conn.ping());
+    try std.testing.expectError(error.AuthenticationRequired, conn.ping());
 }
 
 test "database" {
@@ -2770,7 +2771,7 @@ test "scan commands" {
         try std.testing.expectEqual(0, page.cursor);
         try std.testing.expectEqual(null, try page.next());
     }
-    try std.testing.expectError(error.RedisError, conn.sscan("scan_hash", 0, .{}));
+    try std.testing.expectError(error.WrongType, conn.sscan("scan_hash", 0, .{}));
     try std.testing.expectError(error.RedisError, conn.scan(0, .{ .count = 0 }));
     try conn.ping();
 }
@@ -2885,7 +2886,7 @@ test "Alloc forms of array commands" {
     try std.testing.expectEqual(2, members[1].score);
 
     // The wrong type is an error, and the connection stays usable.
-    try std.testing.expectError(error.RedisError, conn.lrangeAlloc(allocator, "alloc_hash", 0, -1));
+    try std.testing.expectError(error.WrongType, conn.lrangeAlloc(allocator, "alloc_hash", 0, -1));
     try conn.ping();
     _ = try conn.del(&.{ "alloc_a", "alloc_hash", "alloc_list", "alloc_zset" });
 }

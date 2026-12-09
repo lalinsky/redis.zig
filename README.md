@@ -377,8 +377,9 @@ for (0..len) |_| {
   replies that come in more than one form.
 - The cursor holds the connection until `deinit`, which skips whatever
   wasn't read, so you can stop reading at any point.
-- A Redis error reply returns `error.RedisError` from a typed read, such as
-  `readString` or `readInteger`, also for an element inside an array.
+- A Redis error reply returns an error from a typed read, such as
+  `readString` or `readInteger`, also for an element inside an array (see
+  [Errors and Retries](#errors-and-retries)).
   Reading can continue with the next value. `lastError()` then returns
   the error's message, until the next call on the cursor. `peekError()`
   returns it before reading, without consuming it. `readValue(allocator)` doesn't
@@ -473,8 +474,28 @@ which the rest of a reply is unknown, breaks the connection. On a dedicated
 `Connection`, commands then return `error.ConnectionBroken`; close it and
 connect again.
 
-Commands return a Redis error reply as `error.RedisError`, without its
-message. To see the messages, such as `WRONGTYPE Operation against a key
+Commands return a Redis error reply as an error, by the code its message
+starts with:
+
+| Code | Error |
+|---|---|
+| `WRONGTYPE` | `error.WrongType` |
+| `OOM` | `error.ServerOutOfMemory` |
+| `READONLY` | `error.ReadOnlyReplica` |
+| `MISCONF` | `error.WritesDisabled` |
+| `NOREPLICAS` | `error.NotEnoughReplicas` |
+| `NOAUTH` | `error.AuthenticationRequired` |
+| `WRONGPASS` | `error.AuthenticationFailed` |
+| `NOPERM` | `error.NoPermission` |
+| `LOADING`, `BUSY`, `MASTERDOWN`, `TRYAGAIN`, `CLUSTERDOWN` | `error.ServerBusy` |
+| `UNBLOCKED` | `error.Unblocked` |
+| anything else, such as `ERR` | `error.RedisError` |
+
+They are `redis.ServerError`, and the connection stays usable after them.
+In a pipeline, `.err` has the message, and `redis.Reply.errorFromMessage`
+gives the error for it.
+
+To see the messages, such as `WRONGTYPE Operation against a key
 holding the wrong kind of value`, set `log_error_replies`. It logs the
 message of each command whose reply is an error, `query` and AUTH
 included, as a warning in the `.redis` scope; errors inside an array reply
