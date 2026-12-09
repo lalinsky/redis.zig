@@ -382,13 +382,15 @@ fn auth(self: *Connection, username: ?[]const u8, password: []const u8) !void {
 
 /// SELECT index - Switch the connection to another database. An error reply
 /// is `error.InvalidDatabase`, unless it says the server can't take
-/// commands for now (`error.RedisError`).
+/// commands for now (`error.RedisError`). That includes BUSY, which a server
+/// running a long script sends until the script ends.
 fn select(self: *Connection, database: u32) !void {
     var index_buf: [20]u8 = undefined;
     var r = try self.send(&.{ "SELECT", protocol.formatInt(&index_buf, database) });
     defer r.deinit();
     if (try r.peekError()) |message| {
-        if (classifyErrorReply(message) == .none) return error.InvalidDatabase;
+        const busy = std.mem.startsWith(u8, message, "BUSY ");
+        if (classifyErrorReply(message) == .none and !busy) return error.InvalidDatabase;
     }
     try protocol.readOk(&r);
 }

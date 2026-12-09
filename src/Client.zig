@@ -1700,6 +1700,27 @@ fn initFake(server: *testing.FakeServer, buf: *[32]u8, options: Options) !Client
     return Client.init(std.testing.allocator, std.testing.io, try std.fmt.bufPrint(buf, "127.0.0.1:{d}", .{server.port()}), opts);
 }
 
+test "SELECT rejected with BUSY is retried" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    const S = struct {
+        fn serve(srv: *testing.FakeServer, _io: std.Io) !void {
+            // A script is running on the first connection, and has ended by
+            // the second.
+            try srv.serve(_io, &.{"-BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.\r\n"}, .close);
+            try srv.serve(_io, &.{ "+OK\r\n", "+PONG\r\n" }, .hold);
+        }
+    };
+    var serving = try io.concurrent(S.serve, .{ &server, io });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{ .database = 1 });
+    defer client.deinit();
+    try client.ping();
+}
+
 test "a read timeout isn't retried" {
     const io = std.testing.io;
     var server: testing.FakeServer = try .init(io);
