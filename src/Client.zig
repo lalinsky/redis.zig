@@ -113,6 +113,11 @@ pub const Options = struct {
     /// sent with a password. The client keeps a reference to `username` and `password`,
     /// so they have to stay valid until `deinit`.
     password: ?[]const u8 = null,
+    /// The database to use. Each connection sends SELECT right after
+    /// connecting (and AUTH). An index the server rejects, such as one past
+    /// its `databases` setting, is `error.InvalidDatabase`, which isn't
+    /// retried.
+    database: u32 = 0,
     /// Connect over TLS. `init` loads the certificates once, and all
     /// connections share them; see `Connection.TlsContext.Options`.
     tls: ?Connection.TlsContext.Options = null,
@@ -130,7 +135,7 @@ pub const Options = struct {
     ///
     /// Once the reply starts to arrive, the command has run, so a broken
     /// connection isn't retried then. Neither is a canceled task, a rejected
-    /// password, `error.PoolTimeout` or a TLS error.
+    /// password or database, `error.PoolTimeout` or a TLS error.
     retry_attempts: usize = 3,
     /// How long to wait before the first retry. Each next one waits twice
     /// as long, up to `max_retry_backoff`, less a random part of up to a
@@ -194,6 +199,7 @@ pub fn init(gpa: Allocator, io: std.Io, server: []const u8, options: Options) !C
             .write_timeout = options.write_timeout,
             .username = options.username,
             .password = options.password,
+            .database = options.database,
             .tls = tls_context,
             .log_error_replies = options.log_error_replies,
         },
@@ -386,13 +392,13 @@ fn retry(self: *Client, attempts: *usize, what: []const u8, err: anyerror) std.I
 
 /// Whether `err` may go away on another attempt. A canceled task is never
 /// retried: `error.Canceled` is reported only once, so retrying would lose
-/// the cancelation. Neither is a rejected password, which would only be
-/// rejected again, nor a timeout waiting for a connection from the pool,
+/// the cancelation. Neither is a rejected password or database, which would
+/// only be rejected again, nor a timeout waiting for a connection from the pool,
 /// which would only wait again, nor a TLS error, such as a rejected
 /// certificate or an alert from the server.
 fn retryable(err: anyerror) bool {
     return switch (err) {
-        error.Canceled, error.AuthenticationFailed, error.PoolTimeout, error.TlsNotEnabled => false,
+        error.Canceled, error.AuthenticationFailed, error.InvalidDatabase, error.PoolTimeout, error.TlsNotEnabled => false,
         // A bug in the command, which would only happen again.
         error.WrongArgumentCount => false,
         else => !isTlsError(err),
@@ -1282,6 +1288,32 @@ test "Client auth" {
     try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
 }
 
+test "Client database" {
+    const io = std.testing.io;
+    var db0 = try Client.init(std.testing.allocator, io, "127.0.0.1:26379", .{});
+    defer db0.deinit();
+    var db2 = try Client.init(std.testing.allocator, io, "127.0.0.1:26379", .{ .database = 2 });
+    defer db2.deinit();
+
+    _ = try db0.del(&.{"client_database_key"});
+    try db2.set("client_database_key", "v", .none);
+    try std.testing.expectEqual(0, try db0.exists(&.{"client_database_key"}));
+    {
+        // A result that holds its connection.
+        var value = try db2.get("client_database_key");
+        defer value.deinit();
+        try std.testing.expectEqualStrings("v", value.value.?);
+    }
+    _ = try db2.del(&.{"client_database_key"});
+
+    // A rejected database isn't retried: with a retry, this would wait.
+    var rejected = try Client.init(std.testing.allocator, io, "127.0.0.1:26379", .{ .database = 1000, .min_retry_backoff = .fromSeconds(5) });
+    defer rejected.deinit();
+    const start = std.Io.Clock.awake.now(io);
+    try std.testing.expectError(error.InvalidDatabase, rejected.ping());
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+}
+
 test "Client get holds the connection until deinit" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
@@ -1623,6 +1655,7 @@ test "a canceled operation, a rejected password or a pool timeout isn't retried"
     try std.testing.expect(!try client.retry(&attempts, "operation", error.Canceled));
     try std.testing.expectEqual(0, attempts);
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.AuthenticationFailed));
+    try std.testing.expect(!try client.retry(&attempts, "acquire", error.InvalidDatabase));
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.PoolTimeout));
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.TlsNotEnabled));
     try std.testing.expect(!try client.retry(&attempts, "acquire", error.CertificateIssuerNotFound));
@@ -1665,6 +1698,27 @@ fn initFake(server: *testing.FakeServer, buf: *[32]u8, options: Options) !Client
     var opts = options;
     opts.read_timeout = opts.read_timeout orelse .fromSeconds(2);
     return Client.init(std.testing.allocator, std.testing.io, try std.fmt.bufPrint(buf, "127.0.0.1:{d}", .{server.port()}), opts);
+}
+
+test "SELECT rejected with BUSY is retried" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    const S = struct {
+        fn serve(srv: *testing.FakeServer, _io: std.Io) !void {
+            // A script is running on the first connection, and has ended by
+            // the second.
+            try srv.serve(_io, &.{"-BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.\r\n"}, .close);
+            try srv.serve(_io, &.{ "+OK\r\n", "+PONG\r\n" }, .hold);
+        }
+    };
+    var serving = try io.concurrent(S.serve, .{ &server, io });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{ .database = 1 });
+    defer client.deinit();
+    try client.ping();
 }
 
 test "a read timeout isn't retried" {
