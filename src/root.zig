@@ -8,6 +8,9 @@ pub const Reply = @import("Reply.zig");
 
 pub const TlsContext = Connection.TlsContext;
 
+/// A timeout that waits forever; see `Client.no_timeout`.
+pub const no_timeout = Client.no_timeout;
+
 /// The TLS library, ztls. `tls.enabled` tells whether redis.zig was built
 /// with TLS.
 pub const tls = @import("ztls");

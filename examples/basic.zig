@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("Connected to Redis server\n", .{});
 
     // Set
-    try client.set("hello", "world", .none);
+    try client.set("hello", "world", .persist);
     std.debug.print("SET hello = world\n", .{});
 
     // Values are allocated from the allocator you pass in
@@ -50,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Counters
-    try client.set("counter", "0", .none);
+    try client.set("counter", "0", .persist);
     _ = try client.incrby("counter", 5);
     // Small values can also be read into a stack buffer
     var buf: [32]u8 = undefined;

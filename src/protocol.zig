@@ -205,9 +205,9 @@ pub fn writeBlockingPop(writer: *Writer, name: []const u8, keys: []const []const
 /// When a key set by SET or read by GETEX expires.
 pub const Expiry = union(enum) {
     /// No timeout. An existing one is removed (GETEX sends PERSIST).
-    none,
+    persist,
     /// Keep the key's existing timeout (KEEPTTL for SET).
-    keep_ttl,
+    keep,
     /// Expire after a duration. Sent as EX if it's whole seconds, otherwise
     /// as PX, rounded up to milliseconds. Redis rejects one that isn't
     /// positive.
@@ -281,15 +281,15 @@ fn writeKeyTime(writer: *Writer, seconds_name: []const u8, ms_name: []const u8, 
 /// Write SET, followed by `extra` options such as NX or GET.
 pub fn writeSet(writer: *Writer, key: []const u8, value: []const u8, expiry: Expiry, extra: []const []const u8) Request.Error!void {
     const expiry_len: usize = switch (expiry) {
-        .none => 0,
-        .keep_ttl => 1,
+        .persist => 0,
+        .keep => 1,
         .in, .at => 2,
     };
     var req: Request = try .begin(writer, 3 + expiry_len + extra.len);
     try req.args(&.{ "SET", key, value });
     switch (expiry) {
-        .none => {},
-        .keep_ttl => try req.arg("KEEPTTL"),
+        .persist => {},
+        .keep => try req.arg("KEEPTTL"),
         .in => |duration| try writeExpiry(&req, "EX", "PX", duration.nanoseconds),
         .at => |timestamp| try writeAt(&req, timestamp),
     }
@@ -300,15 +300,15 @@ pub fn writeSet(writer: *Writer, key: []const u8, value: []const u8, expiry: Exp
 /// Write GETEX.
 pub fn writeGetex(writer: *Writer, key: []const u8, expiry: Expiry) Request.Error!void {
     const expiry_len: usize = switch (expiry) {
-        .none => 1,
-        .keep_ttl => 0,
+        .persist => 1,
+        .keep => 0,
         .in, .at => 2,
     };
     var req: Request = try .begin(writer, 2 + expiry_len);
     try req.args(&.{ "GETEX", key });
     switch (expiry) {
-        .none => try req.arg("PERSIST"),
-        .keep_ttl => {},
+        .persist => try req.arg("PERSIST"),
+        .keep => {},
         .in => |duration| try writeExpiry(&req, "EX", "PX", duration.nanoseconds),
         .at => |timestamp| try writeAt(&req, timestamp),
     }
@@ -575,8 +575,8 @@ fn expectCommand(expected: []const []const u8, comptime writeFn: anytype, args: 
 
 test "writeSet" {
     const no: []const []const u8 = &.{};
-    try expectCommand(&.{ "SET", "k", "v" }, writeSet, .{ "k", "v", Expiry.none, no });
-    try expectCommand(&.{ "SET", "k", "v", "KEEPTTL", "NX" }, writeSet, .{ "k", "v", Expiry.keep_ttl, &.{"NX"} });
+    try expectCommand(&.{ "SET", "k", "v" }, writeSet, .{ "k", "v", Expiry.persist, no });
+    try expectCommand(&.{ "SET", "k", "v", "KEEPTTL", "NX" }, writeSet, .{ "k", "v", Expiry.keep, &.{"NX"} });
     try expectCommand(&.{ "SET", "k", "v", "EX", "60" }, writeSet, .{ "k", "v", Expiry{ .in = .fromSeconds(60) }, no });
     try expectCommand(&.{ "SET", "k", "v", "PX", "1500" }, writeSet, .{ "k", "v", Expiry{ .in = .fromMilliseconds(1500) }, no });
     try expectCommand(&.{ "SET", "k", "v", "PX", "1" }, writeSet, .{ "k", "v", Expiry{ .in = .fromNanoseconds(1) }, no });
@@ -632,8 +632,8 @@ test "writeScan" {
 }
 
 test "writeGetex" {
-    try expectCommand(&.{ "GETEX", "k", "PERSIST" }, writeGetex, .{ "k", Expiry.none });
-    try expectCommand(&.{ "GETEX", "k" }, writeGetex, .{ "k", Expiry.keep_ttl });
+    try expectCommand(&.{ "GETEX", "k", "PERSIST" }, writeGetex, .{ "k", Expiry.persist });
+    try expectCommand(&.{ "GETEX", "k" }, writeGetex, .{ "k", Expiry.keep });
     try expectCommand(&.{ "GETEX", "k", "PX", "1500" }, writeGetex, .{ "k", Expiry{ .in = .fromMilliseconds(1500) } });
     try expectCommand(&.{ "GETEX", "k", "PXAT", "1" }, writeGetex, .{ "k", Expiry{ .at = .zero } });
 }
