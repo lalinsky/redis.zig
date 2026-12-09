@@ -153,6 +153,12 @@ pub fn ResourcePool(comptime T: type, comptime Context: type) type {
         /// are open. Otherwise wait for one to be released, behind the tasks
         /// that were already waiting.
         pub fn acquire(self: *Self) AcquireError!*T {
+            return self.acquireTimeout(self.acquire_timeout);
+        }
+
+        /// Like `acquire`, waiting up to `timeout` instead of
+        /// `Options.acquire_timeout`, or as long as it takes for null.
+        pub fn acquireTimeout(self: *Self, timeout: ?Io.Duration) AcquireError!*T {
             const io = self.io;
             try self.mutex.lock(io);
 
@@ -184,7 +190,7 @@ pub fn ResourcePool(comptime T: type, comptime Context: type) type {
                 return self.openInSlot();
             }
 
-            const grant = try self.wait();
+            const grant = try self.wait(timeout);
             return switch (grant) {
                 .item => |item| item,
                 .slot => self.openInSlot(),
@@ -192,9 +198,9 @@ pub fn ResourcePool(comptime T: type, comptime Context: type) type {
         }
 
         /// Wait for a grant, with the mutex held. Returns with it released.
-        fn wait(self: *Self) AcquireError!Grant {
+        fn wait(self: *Self, acquire_timeout: ?Io.Duration) AcquireError!Grant {
             const io = self.io;
-            const deadline: ?Io.Timestamp = if (self.acquire_timeout) |timeout|
+            const deadline: ?Io.Timestamp = if (acquire_timeout) |timeout|
                 Io.Clock.awake.now(io).addDuration(timeout)
             else
                 null;

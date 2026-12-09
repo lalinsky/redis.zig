@@ -61,7 +61,8 @@ error_reply: ErrorReply = .none,
 /// connection that was used and then sat idle may have been closed by the
 /// server in the meantime.
 used: bool = false,
-/// How long a read waits for the server, from `Options.read_timeout`.
+/// How long a read waits for the server, from `Options.read_timeout` or
+/// `setTimeouts`.
 read_timeout: std.Io.Timeout,
 /// From `Options.log_error_replies`.
 log_error_replies: bool = false,
@@ -328,6 +329,15 @@ pub fn connect(self: *Connection, gpa: Allocator, io: std.Io, host: []const u8, 
         try self.select(options.database);
         self.used = false;
     }
+}
+
+/// Change how long each read and write may wait, like
+/// `Options.read_timeout` and `Options.write_timeout`, for the commands
+/// sent from now on.
+pub fn setTimeouts(self: *Connection, read: ?std.Io.Duration, write: ?std.Io.Duration) void {
+    self.read_timeout = ioTimeout(read);
+    self.stream_reader.timeout = self.read_timeout;
+    self.stream_writer.timeout = ioTimeout(write);
 }
 
 /// What replies are read from: ztls's reader on a TLS connection, or the

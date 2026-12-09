@@ -455,7 +455,7 @@ Each read from the server and each write to it waits at most 5 seconds
 (`read_timeout`, `write_timeout`; null waits forever). One that runs out of
 time returns `error.Timeout` and closes the connection. Commands that run
 long on the server, such as KEYS or a slow script, need a longer
-`read_timeout`. Blocking commands such as `blpop` wait up to their own
+`read_timeout`, which you can give just them with `withOptions`. Blocking commands such as `blpop` wait up to their own
 timeout plus 10 seconds instead, and `query` with a blocking command, such
 as BLPOP or XREAD with BLOCK, waits as long as it takes.
 
@@ -502,8 +502,33 @@ If the connection breaks after the server got the command but before the
 reply arrived, the server may have run it, and a retry runs it again. An
 INCR or an LPUSH then applies twice, and other commands report what the
 second run found: SETNX that the key wasn't set, DEL 0, RENAME that the key
-doesn't exist, and a pop loses the element the first run removed. Set
-`retry_attempts = 0` where that matters; it turns off all retries.
+doesn't exist, and a pop loses the element the first run removed. Where
+that matters, turn retries off for those commands with `withOptions` (see
+below), or for the whole client with `retry_attempts = 0`.
+
+### Options for Some Commands
+
+`withOptions` returns a copy of the client with other timeouts, retries or
+logging, for the commands you run through it. It shares the client's
+connections, so it costs nothing to make, and it has all the same methods:
+
+```zig
+// No retries for a counter that mustn't count twice
+_ = try client.withOptions(.{ .retry_attempts = 0 }).incr("visits");
+
+// A longer timeout for slow commands
+const slow = client.withOptions(.{ .read_timeout = .fromSeconds(60) });
+var reply = try slow.query("KEYS", &.{"user:*"});
+defer reply.deinit();
+```
+
+It can change `acquire_timeout`, `read_timeout`, `write_timeout`,
+`retry_attempts`, `min_retry_backoff`, `max_retry_backoff`,
+`retry_read_timeouts` and `log_error_replies`; the fields you leave out keep
+the client's values. To wait forever, pass `@as(?std.Io.Duration, null)`
+as the timeout. Opening a new connection, with its TLS handshake, AUTH and
+SELECT, uses the client's own settings. Don't `deinit` the copy; it's valid
+until the client is `deinit`ed.
 
 ### Server Commands
 
