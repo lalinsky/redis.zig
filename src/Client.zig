@@ -161,12 +161,15 @@ pub const Options = struct {
     log_error_replies: bool = false,
 };
 
+/// A timeout that waits forever. In `CommandOptions`, where a plain null
+/// keeps the current timeout, this turns the timeout off.
+pub const no_timeout: ?std.Io.Duration = null;
+
 /// The settings `withOptions` can change, for the commands run through the
 /// copy it returns. A field left null keeps the current value; see the field
 /// of the same name in `Options`. For a timeout, null means no change, so
-/// to wait forever, pass `@as(?std.Io.Duration, null)`. Opening a new
-/// connection, with its TLS handshake, AUTH and SELECT, uses the client's
-/// own settings.
+/// to wait forever, pass `no_timeout`. Opening a new connection, with its
+/// TLS handshake, AUTH and SELECT, uses the client's own settings.
 pub const CommandOptions = struct {
     acquire_timeout: ??std.Io.Duration = null,
     read_timeout: ??std.Io.Duration = null,
@@ -1319,7 +1322,7 @@ test "Client over TLS" {
     } });
     defer client.deinit();
 
-    try client.set("client_tls_key", "value", .none);
+    try client.set("client_tls_key", "value", .persist);
     const value = (try client.getAlloc(gpa, "client_tls_key")).?;
     defer gpa.free(value);
     try std.testing.expectEqualStrings("value", value);
@@ -1357,7 +1360,7 @@ test "Client get/set" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
     defer client.deinit();
 
-    try client.set("client_test_key", "client_test_value", .none);
+    try client.set("client_test_key", "client_test_value", .persist);
 
     const value = try client.getAlloc(std.testing.allocator, "client_test_key");
     defer if (value) |v| std.testing.allocator.free(v);
@@ -1371,7 +1374,7 @@ test "Client auth" {
     var client = try Client.init(std.testing.allocator, io, "127.0.0.1:26380", .{ .username = "alice", .password = "wonderland" });
     defer client.deinit();
 
-    try client.set("client_auth_key", "v", .none);
+    try client.set("client_auth_key", "v", .persist);
     {
         // Through query, which takes the other path to a pooled connection.
         var value = try client.get("client_auth_key");
@@ -1396,7 +1399,7 @@ test "Client database" {
     defer db2.deinit();
 
     _ = try db0.del(&.{"client_database_key"});
-    try db2.set("client_database_key", "v", .none);
+    try db2.set("client_database_key", "v", .persist);
     try std.testing.expectEqual(0, try db0.exists(&.{"client_database_key"}));
     {
         // A result that holds its connection.
@@ -1418,7 +1421,7 @@ test "Client get holds the connection until deinit" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
 
-    try client.set("client_borrowed", "value", .none);
+    try client.set("client_borrowed", "value", .persist);
     {
         var value = try client.get("client_borrowed");
         defer value.deinit();
@@ -1451,7 +1454,7 @@ test "Client incr/decr" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
     defer client.deinit();
 
-    try client.set("client_counter", "100", .none);
+    try client.set("client_counter", "100", .persist);
 
     const val1 = try client.incrby("client_counter", 10);
     try std.testing.expectEqual(110, val1);
@@ -1464,7 +1467,7 @@ test "Client del" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{});
     defer client.deinit();
 
-    try client.set("client_delete_key", "to_delete", .none);
+    try client.set("client_delete_key", "to_delete", .persist);
     const deleted = try client.del(&.{"client_delete_key"});
     try std.testing.expectEqual(1, deleted);
 
@@ -1513,7 +1516,7 @@ test "Client commands with many keys" {
 test "Client closes the connection of a pipeline dropped with queued commands" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
-    try client.set("client_pipe_drop", "1", .none);
+    try client.set("client_pipe_drop", "1", .persist);
     try std.testing.expect(client.pool.stats().idle > 0);
 
     {
@@ -1547,7 +1550,7 @@ test "Client connection reused after RedisError" {
     defer client.deinit();
 
     // Set a string value
-    try client.set("error_test_key", "not_a_number", .none);
+    try client.set("error_test_key", "not_a_number", .persist);
 
     // Try to increment it - should error but connection should be reused
     _ = client.incr("error_test_key") catch {};
@@ -1567,7 +1570,7 @@ test "Client scan returns each page's connection to the pool" {
 
     var name_buf: [32]u8 = undefined;
     for (0..20) |i| {
-        try client.set(try std.fmt.bufPrint(&name_buf, "client_scan:{d}", .{i}), "x", .none);
+        try client.set(try std.fmt.bufPrint(&name_buf, "client_scan:{d}", .{i}), "x", .persist);
     }
     var count: usize = 0;
     var cursor: u64 = 0;
@@ -1587,7 +1590,7 @@ test "Client keeps the connection when getBuf runs out of space" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
 
-    try client.set("client_getbuf_key", "0123456789", .none);
+    try client.set("client_getbuf_key", "0123456789", .persist);
 
     var buf: [4]u8 = undefined;
     try std.testing.expectError(error.ValueTooLarge, client.getBuf(&buf, "client_getbuf_key"));
@@ -1601,8 +1604,8 @@ test "Client query returns the connection when the reply is closed early" {
     var client = try Client.init(std.testing.allocator, std.testing.io, "127.0.0.1:26379", .{ .max_idle = 1 });
     defer client.deinit();
 
-    try client.set("client_query_a", "1", .none);
-    try client.set("client_query_b", "2", .none);
+    try client.set("client_query_a", "1", .persist);
+    try client.set("client_query_b", "2", .persist);
 
     {
         var reply = try client.query("MGET", &.{ "client_query_a", "client_query_missing", "client_query_b" });
@@ -1629,8 +1632,8 @@ test "Client query keeps the connection after a value too large to borrow" {
     defer client.deinit();
 
     const value: []const u8 = &@as([1000]u8, @splat('x'));
-    try client.set("client_query_big", value, .none);
-    try client.set("client_query_small", "small", .none);
+    try client.set("client_query_big", value, .persist);
+    try client.set("client_query_small", "small", .persist);
 
     const S = struct {
         fn read(c: *Client) !void {
@@ -1752,7 +1755,7 @@ test "takeConnection" {
         defer reply.deinit();
         try std.testing.expectEqualStrings("QUEUED", try reply.readStatus());
     }
-    try std.testing.expect(try client.setnx("take_connection_key", "b", .none));
+    try std.testing.expect(try client.setnx("take_connection_key", "b", .persist));
     {
         var reply = try conn.query("EXEC", &.{});
         defer reply.deinit();
@@ -1773,7 +1776,7 @@ test "withOptions" {
     // next command on the same connection.
     const slow = client.withOptions(.{
         .read_timeout = .fromSeconds(60),
-        .write_timeout = @as(?std.Io.Duration, null),
+        .write_timeout = no_timeout,
         .log_error_replies = true,
     });
     var attempts: usize = 0;
@@ -1972,7 +1975,7 @@ test "temporary error replies are retried" {
         defer reply.deinit();
         try std.testing.expectEqualStrings("PONG", (try reply.readString()).?);
     }
-    try client.set("k", "v", .none);
+    try client.set("k", "v", .persist);
     try std.testing.expectError(error.RedisError, client.ping());
 }
 
@@ -2095,7 +2098,7 @@ test "retry after server restart" {
     defer client.deinit();
 
     // Set a key
-    try client.set("retry_test_key", "before_restart", .none);
+    try client.set("retry_test_key", "before_restart", .persist);
 
     // Verify it's there
     var buf: [1024]u8 = undefined;
@@ -2113,7 +2116,7 @@ test "retry after server restart" {
     }.run, .{io});
 
     // Try immediately with stale connection - should fail and retry
-    try client.set("retry_test_key", "after_restart", .none);
+    try client.set("retry_test_key", "after_restart", .persist);
 
     start_thread.join();
 

@@ -506,8 +506,8 @@ test "pipeline set + get" {
 
     var pipe = Pipeline.init(&conn, null);
 
-    try pipe.set("pipe_key1", "value1", .none);
-    try pipe.set("pipe_key2", "value2", .none);
+    try pipe.set("pipe_key1", "value1", .persist);
+    try pipe.set("pipe_key2", "value2", .persist);
     try pipe.get("pipe_key1");
     try pipe.get("pipe_key2");
 
@@ -532,7 +532,7 @@ test "pipeline multiple incr" {
     defer conn.close();
 
     // Set initial value
-    conn.set("pipe_counter", "0", .none) catch {};
+    conn.set("pipe_counter", "0", .persist) catch {};
 
     var pipe = Pipeline.init(&conn, null);
 
@@ -558,7 +558,7 @@ test "pipeline mixed commands" {
 
     var pipe = Pipeline.init(&conn, null);
 
-    try pipe.set("pipe_mix", "100", .none);
+    try pipe.set("pipe_mix", "100", .persist);
     try pipe.incr("pipe_mix");
     try pipe.get("pipe_mix");
     try pipe.del(&.{"pipe_mix"});
@@ -616,7 +616,7 @@ test "pipeline key and set commands" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
     _ = try conn.del(&.{ "pipe_keys_a", "pipe_keys_b", "pipe_set" });
-    try conn.set("pipe_keys_a", "1", .none);
+    try conn.set("pipe_keys_a", "1", .persist);
 
     var pipe = Pipeline.init(&conn, null);
     try pipe.expire("pipe_keys_a", .fromMilliseconds(60_500));
@@ -668,9 +668,9 @@ test "pipeline string commands" {
     try pipe.incrbyfloat("pipe_str_float", 0.5);
     try pipe.hsetnx("pipe_str_hash", "f", "1");
     try pipe.hincrbyfloat("pipe_str_hash", "f", 0.5);
-    try pipe.setnx("pipe_str_a", "x", .none);
+    try pipe.setnx("pipe_str_a", "x", .persist);
     try pipe.setxx("pipe_str_a", "abcd", .{ .in = .fromSeconds(60) });
-    try pipe.setget("pipe_str_a", "e", .keep_ttl);
+    try pipe.setget("pipe_str_a", "e", .keep);
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -721,7 +721,7 @@ test "pipeline misc commands" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
     _ = try conn.del(&.{ "pipe_misc_a", "pipe_misc_b", "pipe_misc_list", "pipe_misc_set", "pipe_misc_set2" });
-    try conn.set("pipe_misc_a", "hello", .none);
+    try conn.set("pipe_misc_a", "hello", .persist);
     _ = try conn.rpush("pipe_misc_list", &.{ "a", "b" });
     _ = try conn.sadd("pipe_misc_set", &.{"m"});
 
@@ -762,7 +762,7 @@ test "pipeline error handling" {
     var pipe = Pipeline.init(&conn, null);
 
     // SET a string value, then INCR it (will fail), then GET it (should still work)
-    try pipe.set("pipe_err", "not_a_number", .none);
+    try pipe.set("pipe_err", "not_a_number", .persist);
     try pipe.incr("pipe_err");
     try pipe.get("pipe_err");
 
@@ -851,8 +851,8 @@ test "pipeline out of memory skips the remaining replies" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("pipe_oom", "value", .none);
-    try conn.set("pipe_oom_text", "text", .none);
+    try conn.set("pipe_oom", "value", .persist);
+    try conn.set("pipe_oom_text", "text", .persist);
 
     // Fail each allocation in turn. Every failure must free what was already
     // read and leave the connection and the pipeline usable.

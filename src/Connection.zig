@@ -764,8 +764,8 @@ pub fn incrbyfloat(self: *Connection, key: []const u8, delta: f64) !f64 {
 }
 
 /// GETEX key - Get the value of a key and set its expiry, borrowed from the
-/// read buffer, null if it doesn't exist. `.keep_ttl` leaves the timeout
-/// as it is and `.none` removes it.
+/// read buffer, null if it doesn't exist. `.keep` leaves the timeout
+/// as it is and `.persist` removes it.
 ///
 /// The result holds the connection until `deinit`.
 pub fn getex(self: *Connection, key: []const u8, expiry: Expiry) !BorrowedString {
@@ -1740,7 +1740,7 @@ test "simple get/set" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("test_key", "test_value", .none);
+    try conn.set("test_key", "test_value", .persist);
 
     const value = try conn.getAlloc(std.testing.allocator, "test_key");
     defer if (value) |v| std.testing.allocator.free(v);
@@ -1755,7 +1755,7 @@ test "log_error_replies" {
     defer conn.close();
 
     // Logs a warning, and returns the error as usual.
-    try conn.set("log_error_replies", "x", .none);
+    try conn.set("log_error_replies", "x", .persist);
     try std.testing.expectError(error.WrongType, conn.llen("log_error_replies"));
     try std.testing.expectEqual(.none, conn.error_reply);
 
@@ -1805,7 +1805,7 @@ test "database" {
     defer db1.close();
 
     _ = try db0.del(&.{"database_key"});
-    try db1.set("database_key", "v", .none);
+    try db1.set("database_key", "v", .persist);
     try std.testing.expectEqual(0, try db0.exists(&.{"database_key"}));
     try std.testing.expectEqual(1, try db1.exists(&.{"database_key"}));
     _ = try db1.del(&.{"database_key"});
@@ -1910,7 +1910,7 @@ test "get borrows the value" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{ .read_buffer_size = min_read_buffer_size });
     defer conn.close();
 
-    try conn.set("borrowed_key", "borrowed", .none);
+    try conn.set("borrowed_key", "borrowed", .persist);
     _ = try conn.del(&.{"borrowed_missing"});
     {
         var value = try conn.get("borrowed_key");
@@ -1925,7 +1925,7 @@ test "get borrows the value" {
 
     // A value longer than the read buffer is skipped.
     const big: []const u8 = &@as([1000]u8, @splat('x'));
-    try conn.set("borrowed_big", big, .none);
+    try conn.set("borrowed_big", big, .persist);
     try std.testing.expectError(error.ValueTooLarge, conn.get("borrowed_big"));
     const owned = (try conn.getAlloc(std.testing.allocator, "borrowed_big")).?;
     defer std.testing.allocator.free(owned);
@@ -1948,7 +1948,7 @@ test "getBuf" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("getbuf_key", "0123456789", .none);
+    try conn.set("getbuf_key", "0123456789", .persist);
 
     var buf: [10]u8 = undefined;
     try std.testing.expectEqualStrings("0123456789", (try conn.getBuf(&buf, "getbuf_key")).?);
@@ -1964,8 +1964,8 @@ test "query" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("query_a", "1", .none);
-    try conn.set("query_b", "two", .none);
+    try conn.set("query_a", "1", .persist);
+    try conn.set("query_b", "two", .persist);
 
     {
         var reply = try conn.query("MGET", &.{ "query_a", "query_missing", "query_b" });
@@ -2064,7 +2064,7 @@ test "del" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("delete_key", "to_be_deleted", .none);
+    try conn.set("delete_key", "to_be_deleted", .persist);
     const deleted = try conn.del(&.{"delete_key"});
     try std.testing.expectEqual(1, deleted);
 
@@ -2078,7 +2078,7 @@ test "incr/decr" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("counter", "10", .none);
+    try conn.set("counter", "10", .persist);
 
     const val1 = try conn.incrby("counter", 5);
     try std.testing.expectEqual(15, val1);
@@ -2098,8 +2098,8 @@ test "exists" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("exists_key1", "value1", .none);
-    try conn.set("exists_key2", "value2", .none);
+    try conn.set("exists_key1", "value1", .persist);
+    try conn.set("exists_key2", "value2", .persist);
 
     const count = try conn.exists(&.{ "exists_key1", "exists_key2", "nonexistent" });
     try std.testing.expectEqual(2, count);
@@ -2118,7 +2118,7 @@ test "expire and ttl" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("expire_test", "value", .none);
+    try conn.set("expire_test", "value", .persist);
 
     try std.testing.expect(try conn.expire("expire_test", .fromSeconds(100)));
     const ttl_ms = (try conn.ttl("expire_test")).in.toMilliseconds();
@@ -2322,9 +2322,9 @@ test "mget" {
     try conn.connect(std.testing.allocator, std.testing.io, "127.0.0.1", testing.node1, .{});
     defer conn.close();
 
-    try conn.set("mget_a", "1", .none);
+    try conn.set("mget_a", "1", .persist);
     _ = try conn.del(&.{"mget_missing"});
-    try conn.set("mget_b", "22", .none);
+    try conn.set("mget_b", "22", .persist);
 
     {
         var it = try conn.mget(&.{ "mget_a", "mget_missing", "mget_b" });
@@ -2493,7 +2493,7 @@ test "key and expiry commands" {
     defer conn.close();
 
     _ = try conn.del(&.{ "keys_a", "keys_b", "keys_list", "keys_missing" });
-    try conn.set("keys_a", "1", .none);
+    try conn.set("keys_a", "1", .persist);
 
     try std.testing.expectEqual(.string, try conn.keyType("keys_a"));
     try std.testing.expectEqual(.none, try conn.keyType("keys_missing"));
@@ -2521,7 +2521,7 @@ test "key and expiry commands" {
 
     try conn.rename("keys_a", "keys_b");
     try std.testing.expectEqual(.none, try conn.keyType("keys_a"));
-    try conn.set("keys_a", "2", .none);
+    try conn.set("keys_a", "2", .persist);
     try std.testing.expect(!try conn.renamenx("keys_a", "keys_b"));
     try std.testing.expectError(error.RedisError, conn.rename("keys_missing", "keys_b"));
 
@@ -2613,9 +2613,9 @@ test "string commands" {
     // SET with an expiry.
     try conn.set("str_c", "x", .{ .in = .fromMilliseconds(60_500) });
     try std.testing.expect((try conn.ttl("str_c")).in.toMilliseconds() > 60_000);
-    try conn.set("str_c", "y", .keep_ttl);
+    try conn.set("str_c", "y", .keep);
     try std.testing.expect((try conn.ttl("str_c")).in.toMilliseconds() > 50_000);
-    try conn.set("str_c", "z", .none);
+    try conn.set("str_c", "z", .persist);
     try std.testing.expectEqual(Ttl.persistent, try conn.ttl("str_c"));
     const now = std.Io.Timestamp.now(std.testing.io, .real);
     try conn.set("str_c", "z", .{ .at = now.addDuration(.fromSeconds(60)) });
@@ -2635,7 +2635,7 @@ test "getex, getrange, setrange, copy and expiretime" {
     defer conn.close();
     _ = try conn.del(&.{ "misc_a", "misc_b" });
 
-    try conn.set("misc_a", "Hello World", .none);
+    try conn.set("misc_a", "Hello World", .persist);
     {
         var value = try conn.getex("misc_a", .{ .in = .fromSeconds(60) });
         defer value.deinit();
@@ -2643,16 +2643,16 @@ test "getex, getrange, setrange, copy and expiretime" {
     }
     try std.testing.expect((try conn.ttl("misc_a")).in.toSeconds() > 50);
     var buf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("Hello World", (try conn.getexBuf(&buf, "misc_a", .keep_ttl)).?);
+    try std.testing.expectEqualStrings("Hello World", (try conn.getexBuf(&buf, "misc_a", .keep)).?);
     try std.testing.expect((try conn.ttl("misc_a")).in.toSeconds() > 50);
     const exp = (try conn.expiretime("misc_a")).at;
     try std.testing.expect(exp.toSeconds() > 1_700_000_000);
-    const owned = (try conn.getexAlloc(std.testing.allocator, "misc_a", .none)).?;
+    const owned = (try conn.getexAlloc(std.testing.allocator, "misc_a", .persist)).?;
     std.testing.allocator.free(owned);
     try std.testing.expectEqual(Ttl.persistent, try conn.ttl("misc_a"));
     try std.testing.expectEqual(ExpireTime.persistent, try conn.expiretime("misc_a"));
     try std.testing.expectEqual(ExpireTime.missing, try conn.expiretime("misc_missing"));
-    try std.testing.expectEqual(null, try conn.getexBuf(&buf, "misc_missing", .none));
+    try std.testing.expectEqual(null, try conn.getexBuf(&buf, "misc_missing", .persist));
 
     {
         var part = try conn.getrange("misc_a", 0, 4);
@@ -2668,7 +2668,7 @@ test "getex, getrange, setrange, copy and expiretime" {
 
     try std.testing.expect(try conn.copy("misc_a", "misc_b", .{}));
     try std.testing.expect(!try conn.copy("misc_a", "misc_b", .{}));
-    try conn.set("misc_a", "changed", .none);
+    try conn.set("misc_a", "changed", .persist);
     try std.testing.expect(try conn.copy("misc_a", "misc_b", .{ .replace = true }));
     try std.testing.expectEqualStrings("changed", (try conn.getBuf(&buf, "misc_b")).?);
     _ = try conn.del(&.{ "misc_a", "misc_b" });
@@ -2750,7 +2750,7 @@ test "scan commands" {
     // Enough keys to need several pages with a small COUNT.
     var name_buf: [32]u8 = undefined;
     for (0..50) |i| {
-        try conn.set(try std.fmt.bufPrint(&name_buf, "scan_key:{d}", .{i}), "x", .none);
+        try conn.set(try std.fmt.bufPrint(&name_buf, "scan_key:{d}", .{i}), "x", .persist);
     }
     var seen: [50]bool = @splat(false);
     var cursor: u64 = 0;
@@ -2889,7 +2889,7 @@ test "Alloc forms of array commands" {
     const allocator = arena.allocator();
     _ = try conn.del(&.{ "alloc_a", "alloc_hash", "alloc_list", "alloc_zset" });
 
-    try conn.set("alloc_a", "1", .none);
+    try conn.set("alloc_a", "1", .persist);
     const values = try conn.mgetAlloc(allocator, &.{ "alloc_a", "alloc_missing" });
     try std.testing.expectEqual(2, values.len);
     try std.testing.expectEqualStrings("1", values[0].?);
@@ -2928,26 +2928,26 @@ test "setnx, setxx and setget" {
     defer conn.close();
     _ = try conn.del(&.{"cond_key"});
 
-    try std.testing.expect(!try conn.setxx("cond_key", "a", .none));
+    try std.testing.expect(!try conn.setxx("cond_key", "a", .persist));
     try std.testing.expectEqual(0, try conn.exists(&.{"cond_key"}));
     try std.testing.expect(try conn.setnx("cond_key", "a", .{ .in = .fromSeconds(60) }));
-    try std.testing.expect(!try conn.setnx("cond_key", "b", .none));
-    try std.testing.expect(try conn.setxx("cond_key", "c", .keep_ttl));
+    try std.testing.expect(!try conn.setnx("cond_key", "b", .persist));
+    try std.testing.expect(try conn.setxx("cond_key", "c", .keep));
     try std.testing.expect((try conn.ttl("cond_key")).in.toSeconds() > 50);
 
     {
-        var old = try conn.setget("cond_key", "d", .none);
+        var old = try conn.setget("cond_key", "d", .persist);
         defer old.deinit();
         try std.testing.expectEqualStrings("c", old.value.?);
     }
     var buf: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("d", (try conn.setgetBuf(&buf, "cond_key", "e", .none)).?);
-    const owned = (try conn.setgetAlloc(std.testing.allocator, "cond_key", "f", .none)).?;
+    try std.testing.expectEqualStrings("d", (try conn.setgetBuf(&buf, "cond_key", "e", .persist)).?);
+    const owned = (try conn.setgetAlloc(std.testing.allocator, "cond_key", "f", .persist)).?;
     defer std.testing.allocator.free(owned);
     try std.testing.expectEqualStrings("e", owned);
 
     _ = try conn.del(&.{"cond_key"});
-    try std.testing.expectEqual(null, try conn.setgetBuf(&buf, "cond_key", "g", .none));
+    try std.testing.expectEqual(null, try conn.setgetBuf(&buf, "cond_key", "g", .persist));
 }
 
 test "TLS" {
@@ -2967,7 +2967,7 @@ test "TLS" {
         try conn.ping();
         // More than a record's worth, both ways, through a small buffer.
         const big: [40000]u8 = @splat('x');
-        try conn.set("tls_key", &big, .none);
+        try conn.set("tls_key", &big, .persist);
         const value = (try conn.getAlloc(gpa, "tls_key")).?;
         defer gpa.free(value);
         try std.testing.expectEqualSlices(u8, &big, value);

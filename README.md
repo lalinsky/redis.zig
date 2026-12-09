@@ -1,599 +1,27 @@
 # redis.zig
 
-A Redis client library for Zig, built on `std.Io` for async I/O.
-
-Requires Zig 0.17.
-
-## Features
-
-- Async I/O via std.Io
-- Connection pooling with a limit, serving waiting tasks in order
-- TLS, with [ztls](https://github.com/lalinsky/ztls)
-- RESP2 protocol implementation, for Redis 6.2 and later (7.0 for `expiretime`)
-- String, key, hash, list, set and sorted set commands
-- Iterators and borrowed values that read replies without allocating
-- Timeouts, and retries with backoff
-
-## Example
-
-```zig
-const std = @import("std");
-const redis = @import("redis");
-
-pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
-    const io = init.io;
-
-    var client = try redis.connect(allocator, io, "localhost:6379");
-    defer client.deinit();
-
-    // Set a value
-    try client.set("hello", "world", .none);
-
-    // Get a value, borrowed from the connection until deinit
-    {
-        var hello = try client.get("hello");
-        defer hello.deinit();
-        if (hello.value) |v| std.debug.print("Value: {s}\n", .{v});
-    }
-
-    // Or copy it into memory from an allocator
-    var arena: std.heap.ArenaAllocator = .init(allocator);
-    defer arena.deinit();
-    if (try client.getAlloc(arena.allocator(), "hello")) |value| {
-        std.debug.print("Value: {s}\n", .{value});
-    }
-
-    // Set with expiration
-    try client.set("temp", "data", .{ .in = .fromSeconds(60) });
-
-    // Increment a counter
-    try client.set("counter", "0", .none);
-    const val = try client.incrby("counter", 5);
-    std.debug.print("Counter: {d}\n", .{val});
-}
-```
-
-## API
-
-Commands are named after the Redis commands, in lowercase (`hgetall`,
-`incrbyfloat`, `hsetnx`). `setnx`, `setxx` and `setget` are SET with the NX,
-XX or GET option. `Alloc`, `Buf`, `Count` and `WithScores` suffixes mark
-variants of the same command, and `keyType` stands for TYPE, a keyword in Zig.
-
-### Authentication
-
-For a server with a password (`requirepass`), or an ACL user, pass them in
-the options. Each connection sends AUTH right after connecting:
-
-```zig
-var client = try redis.Client.init(allocator, io, "localhost:6379", .{
-    .username = "alice", // optional, null for the default user
-    .password = "secret",
-});
-```
-
-A rejected password or username returns `error.AuthenticationFailed`, which
-isn't retried. The client keeps references to `username` and `password`, so
-they have to stay valid until `deinit`. Without TLS, the password is sent in
-cleartext.
-
-### Database
-
-To use a database other than 0, pass its index in the options. Each
-connection sends SELECT right after connecting:
-
-```zig
-var client = try redis.Client.init(allocator, io, "localhost:6379", .{
-    .database = 2,
-});
-```
-
-An index the server rejects, such as one past its `databases` setting (16
-by default), or anything but 0 on a cluster, returns
-`error.InvalidDatabase`, which isn't retried. A `Connection` takes the same
-option.
-
-### TLS
-
-TLS support isn't built by default, because it adds a C cryptography
-library to your build. To include it, pass `.tls` to the dependency in
-your `build.zig`:
-
-```zig
-const redis = b.dependency("redis", .{
-    .target = target,
-    .optimize = optimize,
-    .tls = .native, // or .libssl, see below
-});
-```
-
-Then connect with the `tls` option:
-
-```zig
-var client = try redis.Client.init(allocator, io, "redis.example.com:6379", .{
-    .tls = .{},
-});
-defer client.deinit();
-```
-
-The server's certificate is checked against the system's certificate
-authorities, and against the host, or `server_name` if set. For a server
-with a certificate from your own CA, give the CA's PEM file as
-`.ca = .{ .file = "ca.pem" }`.
-
-If the server asks for a client certificate, give it as `client_cert`.
-Redis servers with TLS enabled do by default; hosted services usually
-don't:
-
-```zig
-.tls = .{
-    .ca = .{ .file = "ca.pem" },
-    .client_cert = .{ .cert_file = "client.pem", .key_file = "client-key.pem" },
-},
-```
-
-The client loads the certificates once, in `init`. A `Connection` takes a
-`redis.TlsContext` instead, which you load once and share:
-
-```zig
-var ctx = try redis.TlsContext.init(allocator, io, .{ .ca = .{ .file = "ca.pem" } });
-defer ctx.deinit(allocator);
-
-var conn: redis.Connection = undefined;
-try conn.connect(allocator, io, "redis.example.com", 6379, .{ .tls = &ctx });
-defer conn.close();
-```
-
-`read_timeout`, not `connect_timeout`, limits the handshake.
-`insecure_skip_verify` turns the certificate check off, for tests only.
-
-In a build without TLS, the `tls` option fails with `error.TlsNotEnabled`,
-and `redis.tls.enabled` is false.
-
-TLS comes from [ztls](https://github.com/lalinsky/ztls), exported as
-`redis.tls`. Instead of `.native`, its own TLS implementation, you can
-pick `.libssl`, for servers that need older protocol versions or cipher
-suites; see ztls's README for the differences.
-
-### Memory
-
-Commands that return a single string, such as `get`, `hget`, `lpop` or
-`lindex`, come in three forms:
-
-- `get(key)` returns a `redis.BorrowedString`. Its `value` is borrowed from
-  the connection's read buffer, and it holds the connection until `deinit`.
-  A value that doesn't fit in the read buffer returns
-  `error.ValueTooLarge`; it is skipped, so read it with `getAlloc`.
-- `getAlloc(allocator, key)` copies the value into memory from `allocator`,
-  owned by the caller, without a length limit. If the allocator runs out of
-  memory, it returns `error.OutOfMemory` and the connection stays usable.
-- `getBuf(buf, key)` copies the value into a buffer you provide, and
-  returns `error.ValueTooLarge` if it doesn't fit.
-
-Commands that return many values, such as `mget` or `hgetall`, return an
-iterator that reads them straight from the connection:
-
-```zig
-var it = try client.hgetall("user:1");
-defer it.deinit();
-while (try it.next()) |pair| {
-    std.debug.print("{s} = {s}\n", .{ pair.field, pair.value });
-}
-```
-
-- `next()` returns items borrowed from the connection's read buffer, valid
-  until the next call. An item, as encoded on the wire, has to fit in the
-  read buffer (`read_buffer_size`); for `hgetall` that is the field and the
-  value together, with their headers. A longer one returns
-  `error.ValueTooLarge` and stays unread.
-- `nextAlloc(allocator)` copies the item into memory from `allocator`,
-  without a length limit. Use it for items you keep, or after
-  `error.ValueTooLarge`.
-- `remaining()` tells how many items haven't been read yet.
-- The iterator holds its connection until `deinit`, which skips the items
-  that weren't read, so you can stop at any point. On `Client`, other
-  commands meanwhile use other connections from the pool.
-
-Each of these commands also has an `Alloc` form that reads all the items
-into a slice and gives the connection back at once:
-
-```zig
-var arena: std.heap.ArenaAllocator = .init(allocator);
-defer arena.deinit();
-const fields = try client.hgetallAlloc(arena.allocator(), "user:1");
-```
-
-What an `Alloc` form returns is allocated from the allocator you pass and
-belongs to you. A single string, as from `getAlloc`, is one allocation
-that you can free yourself. A result made of many strings, such as a slice
-from `hgetallAlloc` or a pair from `blpopAlloc`, allocates each string on
-its own, so read it into an arena and free the arena.
-
-### Read Buffer Size
-
-Borrowed values (`get`, `hget`, iterator `next()`, `Reply.readString`) are
-slices of the connection's read buffer, so they can be at most
-`read_buffer_size` bytes (4096 by default), including protocol overhead.
-Size it for the largest value you want to borrow, and use the `Alloc` or
-`Buf` variants for anything larger. Each connection has its own buffer,
-of at least 256 bytes, so that status and error lines fit.
-Pops, `getdel` and `setget` remove the value before it's read, so one that
-can't be read (too large, out of memory, a broken connection) is lost. Use
-`lpopAlloc`, `getdelAlloc` and the like if values can be larger than the
-buffer.
-
-### String Commands
-
-- `get(key)`, `getAlloc(allocator, key)`, `getBuf(buf, key)` - Get the value of a key
-- `mget(keys)` - Iterate over the values of keys, null for a missing key, also as `mgetAlloc`
-- `set(key, value, expiry)` - Set the string value of a key
-  - `expiry` is a `redis.Expiry`: `.none`, `.keep_ttl`, `.{ .in = duration }` or `.{ .at = timestamp }`
-- `setnx(key, value, expiry)`, `setxx(key, value, expiry)` - Set the value only if the key doesn't exist, or only if it does; returns whether it was set
-- `setget(key, value, expiry)` - Set the value and return the old one, also as `setgetAlloc`/`setgetBuf`
-- `mset(pairs)`, `msetnx(pairs)` - Set the values of keys (`msetnx` only if none exists), as `redis.KeyValue` pairs
-- `getdel(key)` - Get the value of a key and delete it, also as `getdelAlloc`/`getdelBuf`
-- `getex(key, expiry)` - Get the value of a key and set (`.none` removes, `.keep_ttl` keeps) its timeout, also as `getexAlloc`/`getexBuf`
-- `getrange(key, start, end)` - Get part of a value, also as `getrangeAlloc`/`getrangeBuf`
-- `setrange(key, offset, value)` - Overwrite part of a value
-- `append(key, value)` - Append a value to a key
-- `strlen(key)` - Get the length of the value of a key
-- `incr(key)` - Increment the integer value of a key by one
-- `incrby(key, delta)` - Increment the integer value by amount
-- `decr(key)` - Decrement the integer value of a key by one
-- `decrby(key, delta)` - Decrement the integer value by amount
-- `incrbyfloat(key, delta)` - Increment the float value of a key
-
-### Key Commands
-
-- `del(keys)`, `unlink(keys)` - Delete keys (`unlink` frees their memory in the background)
-- `exists(keys)` - Count how many of the keys exist
-- `expire(key, duration)` - Set a timeout on a key, as a `std.Io.Duration`
-- `expireat(key, timestamp)` - Set the time at which a key expires, as a `std.Io.Timestamp`
-- `persist(key)` - Remove the timeout of a key
-- `ttl(key)` - Get the time to live of a key, as `redis.Ttl`: `.missing`, `.persistent` or `.{ .in = duration }`
-- `expiretime(key)` - Get the time at which a key expires, as `redis.ExpireTime`: `.missing`, `.persistent` or `.{ .at = timestamp }`
-- `copy(source, destination, opts)` - Copy the value of a key; `.{ .replace = true }` overwrites the destination
-- `rename(key, new_key)`, `renamenx(key, new_key)` - Rename a key
-- `keyType(key)` - Get the type of the value stored at a key, as `redis.KeyType`
-
-### Hash Commands
-
-- `hget(key, field)`, `hgetAlloc(allocator, key, field)`, `hgetBuf(buf, key, field)` - Get the value of a hash field
-- `hset(key, field, value)` - Set the value of a hash field
-- `hmset(key, fields)` - Set multiple hash fields
-- `hdel(key, fields)` - Delete one or more hash fields
-- `hexists(key, field)` - Determine if a hash field exists
-- `hlen(key)` - Get the number of fields in a hash
-- `hsetnx(key, field, value)` - Set a hash field, only if it doesn't exist
-- `hincrby(key, field, delta)` - Increment the integer value of a hash field
-- `hincrbyfloat(key, field, delta)` - Increment the float value of a hash field
-- `hgetall(key)` - Iterate over the fields and values of a hash, also as `hgetallAlloc`
-- `hkeys(key)` - Iterate over the field names of a hash, also as `hkeysAlloc`
-- `hvals(key)` - Iterate over the values of a hash, also as `hvalsAlloc`
-- `hmget(key, fields)` - Iterate over the values of hash fields, null for a missing field, also as `hmgetAlloc`
-
-### List Commands
-
-- `lpush(key, elements)`, `rpush(key, elements)` - Add elements to the start or end of a list
-- `lpop(key)`, `rpop(key)` - Remove and return the first or last element, also as `lpopAlloc`/`lpopBuf` and so on
-- `lpopCount(key, count)`, `rpopCount(key, count)` - Remove and iterate over up to `count` elements, also as `lpopCountAlloc`/`rpopCountAlloc`
-- `blpop(keys, timeout)`, `brpop(keys, timeout)` - Like `lpop`/`rpop` on the first non-empty list, waiting up to `timeout`; returns the key and the element, also as `blpopAlloc`/`blpopBuf` and so on
-- `lmove(source, destination, from, to)` - Move an element between ends of lists (`redis.ListEnd`), also as `lmoveAlloc`/`lmoveBuf`
-- `blmove(source, destination, from, to, timeout)` - Like `lmove`, waiting for an element, also as `blmoveAlloc`/`blmoveBuf`
-- `linsert(key, position, pivot, element)` - Insert an element before or after another (`redis.InsertPosition`)
-- `lpos(key, element)` - Get the index of an element
-- `llen(key)` - Get the length of a list
-- `lrange(key, start, stop)` - Iterate over a range of elements, also as `lrangeAlloc`
-- `lindex(key, index)` - Get an element by its index, also as `lindexAlloc`/`lindexBuf`
-- `lset(key, index, element)` - Set an element by its index
-- `lrem(key, count, element)` - Remove elements equal to `element`
-- `ltrim(key, start, stop)` - Keep only a range of elements
-
-The timeout of `blpop`, `brpop` and `blmove` is a `?std.Io.Duration`: null waits
-forever, and a zero duration returns almost at once. They wait for their
-reply up to their timeout plus 10 seconds, whatever the `read_timeout`.
-
-### Set Commands
-
-- `sadd(key, members)`, `srem(key, members)` - Add or remove members of a set
-- `scard(key)` - Get the number of members of a set
-- `sismember(key, member)` - Determine if a value is a member of a set
-- `smembers(key)` - Iterate over the members of a set, also as `smembersAlloc`
-- `sinter(keys)`, `sunion(keys)`, `sdiff(keys)` - Iterate over the intersection, union or difference of sets, also as `sinterAlloc` and so on
-- `smove(source, destination, member)` - Move a member between sets
-- `srandmember(key)` - Get a random member, also as `srandmemberAlloc`/`srandmemberBuf`
-- `srandmemberCount(key, count)` - Iterate over random members, also as `srandmemberCountAlloc`
-- `spop(key)` - Remove and return a random member, also as `spopAlloc`/`spopBuf`
-
-### Sorted Set Commands
-
-Scores are `f64`; `std.math.inf(f64)` works as an open end of a range.
-
-- `zadd(key, members)` - Add members or update their scores, as `redis.MemberScore` pairs
-- `zrem(key, members)` - Remove members
-- `zscore(key, member)` - Get the score of a member
-- `zincrby(key, member, delta)` - Increment the score of a member
-- `zcard(key)` - Get the number of members
-- `zcount(key, min, max)` - Count the members with a score in a range
-- `zrank(key, member)`, `zrevrank(key, member)` - Get the index of a member, from the lowest or highest score
-- `zrange(key, start, stop)`, `zrevrange(key, start, stop)` - Iterate over members by index, also as `zrangeAlloc`/`zrevrangeAlloc`
-- `zrangebyscore(key, min, max)` - Iterate over members by score, also as `zrangebyscoreAlloc`
-- `zrangeWithScores`, `zrevrangeWithScores`, `zrangebyscoreWithScores` - The same, as `redis.MemberScore` pairs, also as `zrangeWithScoresAlloc` and so on
-- `zpopmin(key, count)`, `zpopmax(key, count)` - Remove and iterate over the members with the lowest or highest scores, also as `zpopminAlloc`/`zpopmaxAlloc`
-
-### Scanning
-
-`scan`, `hscan`, `sscan` and `zscan` read one page of keys, hash fields,
-set members or sorted set members at a time, without blocking the server
-like `KEYS` or `smembers` on a large set. Start with cursor 0 and pass each
-page's `cursor` to the next call, until it's 0:
-
-```zig
-var cursor: u64 = 0;
-while (true) {
-    var page = try client.scan(cursor, .{ .match = "user:*", .count = 100 });
-    defer page.deinit();
-    while (try page.next()) |key| {
-        std.debug.print("{s}\n", .{key});
-    }
-    cursor = page.cursor;
-    if (cursor == 0) break;
-}
-```
-
-A page can be empty before the scan ends, and an element can appear more
-than once. Each page holds a connection until `deinit`, like an iterator.
-
-### Query Cursor
-
-`query(name, args)` sends a command and returns a `redis.Reply` cursor that
-reads the reply straight from the connection, without allocating:
-
-```zig
-var reply = try client.query("MGET", &.{ "a", "b", "c" });
-defer reply.deinit();
-
-const len = try reply.readArray() orelse return;
-for (0..len) |_| {
-    if (try reply.readString()) |value| {
-        std.debug.print("{s}\n", .{value});
-    }
-}
-```
-
-- Strings are borrowed from the connection's read buffer and stay valid
-  until the next call on the cursor, `peekKind` included. They can be at
-  most `read_buffer_size` bytes long. A longer one returns
-  `error.ValueTooLarge` and stays unread, so you can read it with
-  `readStringAlloc(allocator)` instead, which copies the value and has no
-  length limit, or move past it with `skipValue()`. With a plain `try`,
-  `deinit` skips it. `readStringBuf(buf)` copies a value into your own
-  buffer, with the same rule when it doesn't fit. Status and error lines
-  always have to fit in the read buffer.
-- `readArray()` returns the number of items that follow. Read them one by
-  one with `readString`, `readInteger`, `readArray` and so on, or skip one
-  with `skipValue`. `peekKind()` tells what kind of value comes next, for
-  replies that come in more than one form.
-- The cursor holds the connection until `deinit`, which skips whatever
-  wasn't read, so you can stop reading at any point.
-- A Redis error reply returns an error from a typed read, such as
-  `readString` or `readInteger`, also for an element inside an array (see
-  [Errors and Retries](#errors-and-retries)).
-  Reading can continue with the next value. `lastError()` then returns
-  the error's message, until the next call on the cursor. `peekError()`
-  returns it before reading, without consuming it. `readValue(allocator)` doesn't
-  return the error; it gives a `redis.Value` with the `err` tag instead.
-  Free the value with `value.deinit(allocator)`.
-
-Commands that change the state of the connection they run on, such as
-MULTI/EXEC, WATCH, SELECT, SUBSCRIBE, MONITOR, HELLO, AUTH and CLIENT, need a
-dedicated `Connection` (see [Dedicated Connections](#dedicated-connections)).
-On `Client`, connections are shared through the pool, so `client.query`
-with one of these is a compile error (or
-`error.StatefulCommand` for `SCRIPT DEBUG`, whose subcommand is only known
-at runtime). For the same reason, `client.query` needs a command name known
-at compile time. `Connection.query` accepts these commands and names chosen
-at runtime. Commands that make the server send more than one reply, or keep
-sending (the SUBSCRIBE and UNSUBSCRIBE families, MONITOR, SYNC), aren't
-supported until there's an API for them: they are a compile error on
-`Client.query`, and `Connection.query` returns `error.UnsupportedCommand`.
-
-### Dedicated Connections
-
-For commands that change the state of their connection, such as
-MULTI/EXEC or WATCH, take a connection out of the client's pool:
-
-```zig
-const conn = try client.takeConnection();
-defer client.closeConnection(conn);
-
-var reply = try conn.query("MULTI", &.{});
-reply.deinit();
-// ...
-```
-
-It's an idle connection from the pool, or a new one, opened with the
-client's settings (TLS, password, database), and it has the timeouts of
-the client or the `withOptions` copy that took it. It has all the
-`Connection` methods, and its `query` accepts any command. It's never put
-back in the pool, and no longer counts toward `max_size`, so the pool can
-open another in its place. Close it with `closeConnection` before the
-client is `deinit`ed. Connecting is retried as for any command, but
-unlike on `Client`, commands on it aren't.
-
-### Pipelining
-
-Queue commands on a `Pipeline` and send them together with
-`exec(allocator)`. It returns one `Pipeline.Result` per command, holding
-what the command returns on `Connection`: `.ok`, `.integer`, `.boolean`,
-`.float`, `.string`, `.ttl` or `.expire_time`. A command that failed gets
-`.err` with the Redis error message, and the others still run. With an
-arena, free the arena; otherwise use `Pipeline.freeResults`.
-
-```zig
-var pipe = try client.pipeline();
-defer pipe.deinit();
-try pipe.incr("visits");
-try pipe.get("greeting");
-const results = try pipe.exec(arena.allocator());
-for (results) |result| switch (result) {
-    .err => |message| std.debug.print("failed: {s}\n", .{message}),
-    .integer => |n| std.debug.print("visits: {d}\n", .{n}),
-    .string => |value| std.debug.print("greeting: {?s}\n", .{value}),
-    else => {},
-};
-```
-
-Until `exec` reads the replies, the connection can't run other commands. A
-pipeline dropped with commands still queued breaks its connection, since
-part of them may already be sent.
-
-### Connection Pool
-
-`Client` keeps a pool of connections. Each command takes one, and gives it
-back when it's done; iterators, borrowed values, `query` replies and
-pipelines hold theirs until `deinit`.
-
-- At most `max_size` connections are open at once (16 by default). A
-  command that finds them all in use waits for one, up to `acquire_timeout`
-  (10 s by default), and then returns `error.PoolTimeout`. Waiting commands
-  get connections in the order they started waiting.
-- Up to `max_idle` connections are kept for reuse (all of them by default).
-  With `max_idle_time`, one idle for longer is closed instead of reused.
-- Before an idle connection is reused, the client checks whether the server
-  closed it, such as after its `timeout` setting or a restart, and opens a
-  new one instead. It can check on Linux, macOS and the BSDs. Elsewhere, such
-  as on Windows, set `max_idle_time` below the server's `timeout`.
-- A task that holds a connection, such as with an open iterator, and runs
-  another command needs a second one. With `max_size` in use, it waits for
-  itself until `acquire_timeout`, or forever if that is null.
-- `acquire_timeout` covers only the wait for a free connection. Opening a
-  new one is limited by `connect_timeout`.
-
-The pool itself is in `src/resource_pool.zig`, a generic pool that depends
-only on `std`.
-
-### Timeouts
-
-Each read from the server and each write to it waits at most 5 seconds
-(`read_timeout`, `write_timeout`; null waits forever). One that runs out of
-time returns `error.Timeout` and closes the connection. Commands that run
-long on the server, such as KEYS or a slow script, need a longer
-`read_timeout`, which you can give just them with `withOptions`. Blocking commands such as `blpop` wait up to their own
-timeout plus 10 seconds instead, and `query` with a blocking command, such
-as BLPOP or XREAD with BLOCK, waits as long as it takes.
-
-Set `connect_timeout` where your `Io` supports it, such as zio, so that
-opening a connection to a server that doesn't answer fails instead of
-waiting. It's off by default, because `Io.Threaded` doesn't support it yet
-and panics.
-
-### Errors and Retries
-
-An error that leaves the connection in step with the server, such as a Redis
-error reply, running out of memory or a value of the wrong type, is returned
-and the connection stays usable. An error while reading or writing, after
-which the rest of a reply is unknown, breaks the connection. On a dedicated
-`Connection`, commands then return `error.ConnectionBroken`; close it and
-connect again.
-
-Commands return a Redis error reply as an error, by the code its message
-starts with:
-
-| Code | Error |
-|---|---|
-| `WRONGTYPE` | `error.WrongType` |
-| `OOM` | `error.ServerOutOfMemory` |
-| `READONLY` | `error.ReadOnlyReplica` |
-| `MISCONF` | `error.WritesDisabled` |
-| `NOREPLICAS` | `error.NotEnoughReplicas` |
-| `NOAUTH` | `error.AuthenticationRequired` |
-| `WRONGPASS` | `error.AuthenticationFailed` |
-| `NOPERM` | `error.NoPermission` |
-| `LOADING`, `BUSY`, `MASTERDOWN`, `TRYAGAIN`, `CLUSTERDOWN` | `error.ServerBusy` |
-| `UNBLOCKED` | `error.Unblocked` |
-| `DENIED` | `error.ProtectedMode` |
-| anything else, such as `ERR` | `error.RedisError` |
-
-They are `redis.ServerError`, and the connection stays usable after them,
-except `error.ProtectedMode`: a server in protected mode, which takes
-commands only from its own machine, closes the connection after it. Set a
-password on the server, or change its `protected-mode` or `bind` setting.
-In a pipeline, `.err` has the message, and `redis.Reply.errorFromMessage`
-gives the error for it.
-
-To see the messages, such as `WRONGTYPE Operation against a key
-holding the wrong kind of value`, set `log_error_replies`. It logs the
-message of each command whose reply is an error, `query` and AUTH
-included, as a warning in the `.redis` scope; errors inside an array reply
-and pipeline replies aren't logged. To read the message in your code, use
-`query` (see [Query Cursor](#query-cursor)) or a pipeline.
-
-`Client` sends a command again, up to `retry_attempts` times (3 by
-default), when:
-
-- connecting fails;
-- the connection breaks before the reply starts to arrive;
-- the reply is an error that says the server can't run commands for now:
-  LOADING, READONLY after a failover, TRYAGAIN, MASTERDOWN, CLUSTERDOWN,
-  NOREPLICAS, or too many clients.
-
-The first retry waits up to 10 ms, and each next one up to twice as long,
-at most 1 s (`min_retry_backoff`, `max_retry_backoff`). A broken connection isn't
-retried once the reply has started, since the command has run. Neither is
-a read timeout, since a slow server may still be running the command
-(`retry_read_timeouts` turns that on, except for blocking commands), a
-canceled task, a rejected password or database, `error.ProtectedMode`,
-`error.PoolTimeout`, a TLS error or a pipeline.
-
-If the connection breaks after the server got the command but before the
-reply arrived, the server may have run it, and a retry runs it again. An
-INCR or an LPUSH then applies twice, and other commands report what the
-second run found: SETNX that the key wasn't set, DEL 0, RENAME that the key
-doesn't exist, and a pop loses the element the first run removed. Where
-that matters, turn retries off for those commands with `withOptions` (see
-below), or for the whole client with `retry_attempts = 0`.
-
-### Options for Some Commands
-
-`withOptions` returns a copy of the client with other timeouts, retries or
-logging, for the commands you run through it. It shares the client's
-connections, so it costs nothing to make, and it has all the same methods:
-
-```zig
-// No retries for a counter that mustn't count twice
-_ = try client.withOptions(.{ .retry_attempts = 0 }).incr("visits");
-
-// A longer timeout for slow commands
-const slow = client.withOptions(.{ .read_timeout = .fromSeconds(60) });
-var reply = try slow.query("KEYS", &.{"user:*"});
-defer reply.deinit();
-```
-
-It can change `acquire_timeout`, `read_timeout`, `write_timeout`,
-`retry_attempts`, `min_retry_backoff`, `max_retry_backoff`,
-`retry_read_timeouts` and `log_error_replies`; the fields you leave out keep
-the client's values. To wait forever, pass `@as(?std.Io.Duration, null)`
-as the timeout. Opening a new connection, with its TLS handshake, AUTH and
-SELECT, uses the client's own settings. Don't `deinit` the copy; it's valid
-until the client is `deinit`ed.
-
-### Server Commands
-
-- `ping()` - Ping the server
-- `flushdb()` - Remove all keys from the current database
-- `dbsize()` - Return the number of keys in the current database
+A Redis client for Zig 0.17, built on `std.Io`. It works with any `Io`
+implementation that supports networking, such as `std.Io.Threaded` or
+[zio](https://github.com/lalinsky/zio).
+
+- A connection pool that you share across tasks
+- Typed methods for common commands, plus `query` for any other command
+- Results read straight from the socket, with no allocation unless you ask for it
+- Pipelines, dedicated connections for transactions, and TLS
+- Retries with backoff for failures where the command can safely be sent again
+
+It talks to a single Redis server over RESP2. It doesn't support Pub/Sub,
+Cluster, Sentinel or RESP3.
 
 ## Installation
 
-Add redis.zig as a dependency in your `build.zig.zon`:
+Add the package to your `build.zig.zon`:
 
-```bash
-zig fetch --save "git+https://github.com/lalinsky/redis.zig"
+```sh
+zig fetch --save git+https://github.com/lalinsky/redis.zig
 ```
 
-In your `build.zig`:
+Then import the module in your `build.zig`:
 
 ```zig
 const redis = b.dependency("redis", .{
@@ -603,31 +31,530 @@ const redis = b.dependency("redis", .{
 exe.root_module.addImport("redis", redis.module("redis"));
 ```
 
-To use TLS, see [TLS](#tls).
+To connect over TLS, see [TLS](#tls). TLS is off by default.
+
+## Quick start
+
+```zig
+const std = @import("std");
+const redis = @import("redis");
+
+pub fn main(init: std.process.Init) !void {
+    var client = try redis.connect(init.gpa, init.io, "localhost:6379");
+    defer client.deinit();
+
+    try client.set("greeting", "hello", .persist);
+
+    var buf: [64]u8 = undefined;
+    const value = try client.getBuf(&buf, "greeting");
+    std.debug.print("greeting = {s}\n", .{value orelse "(missing)"});
+}
+```
+
+To try it, start a server with `docker compose up -d` and run the bundled
+example with `zig build run`.
+
+## Creating a client
+
+A `Client` manages a pool of connections to one server. Create one per
+server, share it between all your tasks, and `deinit` it at shutdown.
+
+`redis.connect` creates a client with default settings. To change them, use
+`Client.init`:
+
+```zig
+var client = try redis.Client.init(gpa, io, "redis.internal:6379", .{
+    .password = "secret",
+    .database = 2,
+    .max_size = 32,
+    .read_timeout = .fromSeconds(2),
+});
+defer client.deinit();
+```
+
+The server is `host:port`, where the host is a host name or an IP address.
+Write an IPv6 address in brackets, as in `[::1]:6379`.
+
+Neither function connects. The first command opens the first connection, so
+a wrong address or password shows up as an error from that command. If you
+want to fail early, call `client.ping()` right after creating the client.
+
+The client keeps references to the server string, `username` and
+`password`. They have to stay valid until `deinit`.
+
+The settings you are most likely to change:
+
+| Option | Default | What it does |
+|---|---|---|
+| `max_size` | 16 | The most connections open at once |
+| `acquire_timeout` | 10 s | How long a command waits for a free connection when all are in use, then fails with `error.PoolTimeout` |
+| `read_timeout`, `write_timeout` | 5 s | How long each read or write may wait for the server |
+| `connect_timeout` | none | How long opening a connection may take. `std.Io.Threaded` doesn't support it yet and panics, so leave it unset there |
+| `username`, `password` | none | Credentials, sent with AUTH on each new connection |
+| `database` | 0 | The database, selected with SELECT on each new connection |
+| `read_buffer_size` | 4096 | Limits the size of borrowed values; see [Results and memory](#results-and-memory) |
+| `retry_attempts` | 3 | See [Retries](#retries) |
+| `tls` | off | See [TLS](#tls) |
+| `log_error_replies` | false | See [Logging](#logging) |
+
+`Client.Options` in the API docs lists the rest: idle connection limits,
+backoff timing and buffer sizes.
+
+## Running commands
+
+Commands are methods on the client, named after the Redis command in lower
+case: `client.set`, `client.hget`, `client.zadd`. Arguments and results are
+typed:
+
+```zig
+try client.set("session:42", "abc123", .{ .in = .fromSeconds(3600) });
+
+const visits = try client.incr("visits"); // i64
+const added = try client.sadd("tags", &.{ "zig", "redis" }); // i64
+const is_member = try client.sismember("tags", "zig"); // bool
+const rank = try client.zrank("leaderboard", "alice"); // ?i64, null if missing
+
+switch (try client.ttl("session:42")) {
+    .in => |remaining| std.debug.print("expires in {d} s\n", .{remaining.toSeconds()}),
+    .persistent => std.debug.print("no expiry\n", .{}),
+    .missing => std.debug.print("no such key\n", .{}),
+}
+```
+
+A few conventions:
+
+- Durations and timestamps are `std.Io.Duration` and `std.Io.Timestamp`.
+  They are sent in seconds when they are whole seconds, otherwise in
+  milliseconds.
+- `set`, `setnx`, `setxx`, `setget` and `getex` take an `Expiry`:
+  `.persist` for no expiry, `.keep` to keep the current one,
+  `.{ .in = duration }` or `.{ .at = timestamp }`.
+- Commands that take many keys or values take a slice, such as
+  `client.del(&.{ "a", "b" })`. Pairs use small structs: `KeyValue` for
+  `mset`, `FieldValue` for `hmset` (which sends a multi-field HSET) and
+  `MemberScore` for `zadd`.
+
+Each call takes a connection from the pool, runs the command, and puts the
+connection back, unless the result still needs it. That is the next topic.
+
+For a command without a method, use [`query`](#other-commands).
+
+## Results and memory
+
+Commands that return a string come in three forms. Pick one by how long you
+need the value and how large it can be.
+
+Borrowed forms (`get`, iterators' `next`, the `Reply` cursor) are for
+turning the bytes into your own type as they arrive, without a copy or an
+allocation: parsing a number, decoding JSON, filling a struct. While the
+result is open, it holds its connection, so convert the value and call
+`deinit`; don't run other application logic, I/O or Redis commands in
+between. If you need the string itself for longer, use the `Alloc` or
+`Buf` form.
+
+```zig
+// Borrowed: no copy. The value points into the connection's read buffer.
+{
+    var name = try client.get("user:1:name");
+    defer name.deinit(); // gives the connection back
+    if (name.value) |n| std.debug.print("{s}\n", .{n});
+}
+
+// Alloc: a copy you own.
+const bio = try client.getAlloc(gpa, "user:1:bio");
+defer if (bio) |b| gpa.free(b);
+
+// Buf: a copy into your buffer.
+var buf: [32]u8 = undefined;
+const count = try client.getBuf(&buf, "user:1:count");
+```
+
+| Form | Use it when | Size limit |
+|---|---|---|
+| `get` (borrowed) | You convert the value at once | `read_buffer_size` |
+| `getAlloc` | You keep the value, or it may be large | none |
+| `getBuf` | You know the largest size | your buffer |
+
+A value that doesn't fit returns `error.ValueTooLarge`. The rest of the
+reply is skipped, so the connection stays usable, but **for commands that
+remove what they return** (`lpop`, `rpop`, `spop`, `getdel`, `setget`,
+`lmove`, the blocking pops) **the value is gone**. Use the `Alloc` form for
+those when values can be larger than your limit.
+
+### A borrowed result holds a connection
+
+A borrowed value, an iterator and a scan page each keep their connection out
+of the pool until you call `deinit`. Use them briefly, and always with
+`defer ... deinit()`:
+
+- Another command run meanwhile takes a second connection. With
+  `max_size = 1`, or when all connections are held this way, it waits for
+  `acquire_timeout` and fails with `error.PoolTimeout`.
+- `client.deinit` requires every result to be closed first.
+- A borrowed value is valid only until its `deinit`.
+
+### Lists, hashes and sets
+
+Commands that return many items, such as `lrange`, `hgetall`, `smembers`,
+`mget` or `zrange`, return an iterator. Its items are borrowed until the
+next call to `next`:
+
+```zig
+var fields = try client.hgetall("user:1");
+defer fields.deinit();
+while (try fields.next()) |entry| {
+    std.debug.print("{s} = {s}\n", .{ entry.field, entry.value });
+}
+```
+
+`nextAlloc(allocator)` copies one item, and `collectAlloc(allocator)` copies
+all the remaining ones. Each of these commands also has an `Alloc` form that
+reads the whole reply and returns the connection right away. Every string is
+a separate allocation, so pass an arena:
+
+```zig
+var arena: std.heap.ArenaAllocator = .init(gpa);
+defer arena.deinit();
+
+const tags = try client.smembersAlloc(arena.allocator(), "tags"); // [][]u8
+const scores = try client.zrangeWithScoresAlloc(arena.allocator(), "leaderboard", 0, 9); // []MemberScore
+```
+
+You can stop iterating at any point. `deinit` reads and discards the items
+you didn't read, so the connection is ready for the next command.
+
+### Scanning
+
+`scan`, `hscan`, `sscan` and `zscan` return one page at a time. Start with
+cursor 0 and pass each page's `cursor` to the next call until it's 0 again:
+
+```zig
+var cursor: u64 = 0;
+while (true) {
+    var page = try client.scan(cursor, .{ .match = "session:*", .count = 100 });
+    defer page.deinit();
+    while (try page.next()) |key| {
+        std.debug.print("{s}\n", .{key});
+    }
+    cursor = page.cursor;
+    if (cursor == 0) break;
+}
+```
+
+As in Redis, a key can show up more than once, and a page can be empty
+before the scan is done.
+
+### Blocking commands
+
+`blpop`, `brpop` and `blmove` wait on the server until an element arrives or
+the timeout runs out. A null timeout waits forever.
+
+```zig
+var job = try client.blpop(&.{"jobs"}, .fromSeconds(30));
+defer job.deinit();
+if (job.value) |item| {
+    std.debug.print("{s} from {s}\n", .{ item.value, item.key });
+} else {
+    std.debug.print("timed out\n", .{});
+}
+```
+
+The wait holds a connection, so leave room in `max_size` for every task that
+blocks. The client waits for the reply up to the command's timeout plus 10
+seconds, regardless of `read_timeout`.
+
+## Errors
+
+When Redis replies with an error, the command returns a Zig error chosen by
+the reply's error code. These are in `redis.ServerError`:
+
+| Error | Redis code | Meaning |
+|---|---|---|
+| `WrongType` | WRONGTYPE | The key holds another kind of value |
+| `ServerOutOfMemory` | OOM | The server reached `maxmemory` |
+| `ReadOnlyReplica` | READONLY | Writing to a replica |
+| `WritesDisabled` | MISCONF | The server can't save to disk and refuses writes |
+| `NotEnoughReplicas` | NOREPLICAS | Fewer replicas than `min-replicas-to-write` |
+| `AuthenticationRequired` | NOAUTH | The server needs a password |
+| `AuthenticationFailed` | WRONGPASS | Wrong username or password |
+| `NoPermission` | NOPERM | The ACL user may not run this command or use this key |
+| `ServerBusy` | LOADING, BUSY, MASTERDOWN, TRYAGAIN, CLUSTERDOWN | The server can't run commands for now (all but BUSY are retried first) |
+| `Unblocked` | UNBLOCKED | A blocking command was ended by the server |
+| `ProtectedMode` | DENIED | The server only accepts local connections |
+| `RedisError` | anything else, such as ERR | |
+
+```zig
+const length = client.llen("greeting") catch |err| switch (err) {
+    error.WrongType => 0, // not a list
+    else => return err,
+};
+```
+
+The Zig error doesn't carry the server's message. To see it, turn on
+`log_error_replies`, which logs it as a warning. With `query`, read it from
+`reply.lastError()`. Pipeline results include it.
+
+Other errors you may want to handle:
+
+- **Connection and I/O**: `error.Timeout` (read or write timeout), the socket
+  errors of `std.Io.net`, such as `error.ConnectionRefused`, and
+  `error.EndOfStream` when the server closed the connection. The client
+  closes the connection and, if it can, retries the command.
+- **Pool**: `error.PoolTimeout` when no connection became free within
+  `acquire_timeout`.
+- **Connecting**: `error.AuthenticationFailed` for a rejected password,
+  `error.InvalidDatabase` for a rejected `database`, and TLS errors such as
+  a rejected certificate. Without TLS in the build, `Client.init` with `tls`
+  set fails with `error.TlsNotEnabled`.
+- **Unexpected replies**: `error.UnexpectedType` when the reply isn't what
+  the method expects, and `error.ProtocolError` for a malformed reply.
+
+Methods return inferred error sets, so switch on the errors you care about
+and pass on the rest with `else`.
+
+## Retries
+
+A command that fails is sent again, with exponential backoff, when it may
+not have run, or the server asked to try later:
+
+- Opening the connection failed.
+- The connection broke before the reply started to arrive.
+- The server replied LOADING, MASTERDOWN, TRYAGAIN, CLUSTERDOWN, NOREPLICAS,
+  READONLY, or that it has too many clients.
+
+It's not retried when the connection breaks after the reply started to
+arrive, since the command ran, nor after `error.PoolTimeout`, a
+cancelation, a rejected password or database, `error.ProtectedMode`, a TLS
+error, or a read timeout. A read timeout may just mean a slow server that
+is still running the command. Set `retry_read_timeouts` to retry it anyway;
+blocking commands are never retried after a read timeout.
+
+**A retried command can run twice.** If the connection breaks after the
+server ran the command but before the reply arrives, the client can't tell
+and sends it again. That's harmless for `get` or `set`, but `incr` or
+`lpush` may be applied twice. Turn retries off where that matters, with
+`retry_attempts = 0` for the whole client or `withOptions` for one call.
+
+Commands in a pipeline or on a dedicated connection are not retried, but
+getting the connection for them is.
+
+## Per-call settings
+
+`withOptions` returns a copy of the client with some settings changed:
+timeouts, retries and error logging. The copy shares the pool, costs nothing
+to make, and doesn't need `deinit`:
+
+```zig
+// Don't risk counting twice.
+_ = try client.withOptions(.{ .retry_attempts = 0 }).incr("page_views");
+
+// KEYS can take a while on a large database.
+const slow = client.withOptions(.{ .read_timeout = .fromSeconds(60) });
+var keys = try slow.query("KEYS", &.{"user:*"});
+defer keys.deinit();
+```
+
+A field you leave out keeps the client's value. For the timeouts, this means
+`null` can't mean "no timeout". To wait forever, pass `redis.no_timeout`:
+
+```zig
+const patient = client.withOptions(.{ .read_timeout = redis.no_timeout });
+```
+
+The copy is valid until the original client is `deinit`ed. New connections
+are always opened with the original client's settings.
+
+## Other commands
+
+`query` sends any command and returns a `Reply`, a cursor that reads the
+reply value by value:
+
+```zig
+var reply = try client.query("CONFIG", &.{ "GET", "maxmemory*" });
+defer reply.deinit();
+
+const len = try reply.readArray() orelse 0;
+for (0..len / 2) |_| {
+    const name, const value = try reply.readStringPair();
+    std.debug.print("{s} = {s}\n", .{ name, value });
+}
+```
+
+- The cursor holds a connection until `deinit`, which skips whatever you
+  didn't read.
+- `readString` borrows the string until the next call on the cursor and is
+  limited to `read_buffer_size`. `readStringAlloc` and `readStringBuf` copy
+  it. `readInteger`, `readStatus` and `readArray` read other types.
+- An error reply is returned as a `ServerError` by the read call, and its
+  message is in `reply.lastError()`.
+- `readValue(allocator)` reads a whole value, nested arrays included, as a
+  `redis.Value`. Free it with `value.deinit(allocator)`.
+
+The command name must be known at compile time. Commands that change the
+connection's state (MULTI, WATCH, SELECT, CLIENT, AUTH and similar) are a
+compile error, because the connection goes back to a shared pool
+(`SCRIPT DEBUG` returns `error.StatefulCommand`). Run them on a
+[dedicated connection](#dedicated-connections).
+
+## Pipelines
+
+A pipeline sends several commands together and reads all the replies at
+once, saving a round trip per command:
+
+```zig
+var pipe = try client.pipeline();
+defer pipe.deinit();
+
+try pipe.incr("visits");
+try pipe.expire("visits", .fromSeconds(3600));
+try pipe.get("motd");
+
+var arena: std.heap.ArenaAllocator = .init(gpa);
+defer arena.deinit();
+const results = try pipe.exec(arena.allocator());
+
+switch (results[0]) {
+    .integer => |n| std.debug.print("visits: {d}\n", .{n}),
+    .err => |message| std.debug.print("INCR failed: {s}\n", .{message}),
+    else => unreachable,
+}
+```
+
+- `exec` returns one `Pipeline.Result` per command, in order. A command the
+  server rejected gets `.err` with the message; check for it before reading
+  the value. Free the results with an arena or `Pipeline.freeResults`.
+- The pipeline holds one connection from `client.pipeline()` until
+  `deinit`. You can queue and `exec` again in between.
+- Commands queued but not executed when you call `deinit` close the
+  connection, since some may already have been sent.
+- Pipelines have methods for most commands whose result is a single value,
+  such as `get`, `set`, `incr`, `hset` or `zadd`. Commands that return
+  lists, hashes or sets, and arbitrary commands through `query`, aren't
+  available. `Pipeline` in the API docs lists what is.
+- Commands in a pipeline are not retried.
+
+## Dedicated connections
+
+Commands that change the state of a connection, such as SELECT,
+MULTI/EXEC, WATCH or CLIENT SETNAME, need a connection of their own.
+`takeConnection` takes one out of the pool. Close it with `closeConnection`
+when you're done; it's never reused, so its state can't leak into other
+commands.
+
+```zig
+const conn = try client.takeConnection();
+defer client.closeConnection(conn);
+
+// Read from database 2 without a second client.
+{
+    var reply = try conn.query("SELECT", &.{"2"});
+    defer reply.deinit();
+    _ = try reply.readStatus();
+}
+const count = try conn.dbsize();
+```
+
+A `Connection` has the same command methods as the client, and its `query`
+takes the command name at run time. Some things to know:
+
+- One task at a time. Close every `Reply`, iterator or borrowed value before
+  the next command.
+- Nothing is retried. A connection that failed returns
+  `error.ConnectionBroken` from then on; close it and take another.
+- Taken connections don't count toward `max_size`.
+- Close them before `client.deinit`.
+
+You can also open a `Connection` without a client. It must not move while
+it's open:
+
+```zig
+var conn: redis.Connection = undefined;
+try conn.connect(gpa, io, "localhost", 6379, .{ .password = "secret" });
+defer conn.close();
+try conn.ping();
+```
+
+## TLS
+
+TLS support is chosen at build time with the `tls` option:
+
+- `none` (default): no TLS. `Client.init` with `tls` set fails with
+  `error.TlsNotEnabled`.
+- `native`: the TLS protocol in Zig, with the cryptography from a C library
+  that is built from source along with your program.
+- `libssl`: the TLS protocol from that same library too, which includes
+  C++ code.
+
+Use `native` unless you have a reason not to. Pass the option to the
+dependency:
+
+```zig
+const redis = b.dependency("redis", .{
+    .target = target,
+    .optimize = optimize,
+    .tls = .native,
+});
+```
+
+Then set `tls` in the client options. `.{}` trusts the system's certificate
+authorities. Redis servers require a client certificate by default
+(`tls-auth-clients yes`):
+
+```zig
+var client = try redis.Client.init(gpa, io, "redis.internal:6380", .{
+    .tls = .{
+        .ca = .{ .file = "ca.pem" },
+        .client_cert = .{ .cert_file = "client.pem", .key_file = "client-key.pem" },
+    },
+});
+defer client.deinit();
+```
+
+`Client.init` loads the certificates once and fails if a file is missing.
+The server's certificate is checked against the host name from the server
+string, or `server_name` if set. `insecure_skip_verify` turns all checks off,
+for tests only. `redis.tls.enabled` tells whether the build has TLS.
+
+## Logging
+
+The library logs in the `.redis` scope: connections opened and closed, and
+retries, at debug level. With `log_error_replies`, each error reply is logged
+as a warning with the server's message. To see the debug messages:
+
+```zig
+pub const std_options: std.Options = .{
+    .log_scope_levels = &.{.{ .scope = .redis, .level = .debug }},
+};
+```
+
+## Command overview
+
+The client has methods for these commands. Most that return a string or a
+list also have `Alloc` and `Buf` forms, as described above. The API docs
+have the exact signatures.
+
+| Group | Commands |
+|---|---|
+| Strings | `get`, `set`, `setnx`, `setxx`, `setget`, `getdel`, `getex`, `getrange`, `setrange`, `mget`, `mset`, `msetnx`, `append`, `strlen`, `incr`, `incrby`, `decr`, `decrby`, `incrbyfloat` |
+| Keys | `del`, `unlink`, `exists`, `expire`, `expireat`, `ttl`, `expiretime`, `persist`, `rename`, `renamenx`, `copy`, `keyType`, `scan` |
+| Hashes | `hget`, `hset`, `hmset`, `hsetnx`, `hdel`, `hexists`, `hlen`, `hincrby`, `hincrbyfloat`, `hgetall`, `hkeys`, `hvals`, `hmget`, `hscan` |
+| Lists | `lpush`, `rpush`, `lpop`, `rpop`, `lpopCount`, `rpopCount`, `blpop`, `brpop`, `lmove`, `blmove`, `linsert`, `lpos`, `llen`, `lrange`, `lindex`, `lset`, `lrem`, `ltrim` |
+| Sets | `sadd`, `srem`, `scard`, `sismember`, `smembers`, `sinter`, `sunion`, `sdiff`, `smove`, `srandmember`, `srandmemberCount`, `spop`, `sscan` |
+| Sorted sets | `zadd`, `zrem`, `zscore`, `zincrby`, `zcard`, `zcount`, `zrank`, `zrevrank`, `zrange`, `zrevrange`, `zrangebyscore` (each also `...WithScores`), `zpopmin`, `zpopmax`, `zscan` |
+| Server | `ping`, `dbsize`, `flushdb` |
+
+Anything else goes through `query`.
 
 ## Development
 
-Run tests:
+The tests need the Redis servers from `docker-compose.test.yml`:
 
-```bash
+```sh
+docker compose -f docker-compose.test.yml up -d
 zig build test
-zig build test -Dtls=native
-zig build test -Dtls=libssl
+zig build test -Dtls=native # also runs the TLS tests
+zig build examples
 ```
-
-Run example:
-
-```bash
-docker compose up -d
-zig build run
-```
-
-## Roadmap
-
-- [ ] Pub/Sub support
-- [ ] Transaction support (MULTI/EXEC)
-- [ ] Lua scripting support
-- [ ] Cluster support
 
 ## License
 
