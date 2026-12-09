@@ -6,7 +6,8 @@
 //! - At most `max_size` resources are open at a time, counting the idle ones,
 //!   the ones in use and the ones being opened or closed. A slot is given up
 //!   only once its resource is closed, so the limit holds for something like
-//!   a database server's connection limit too.
+//!   a database server's connection limit too, except for resources taken
+//!   out of the pool with `detach`, which no longer count.
 //! - A task that finds nothing free waits, up to `acquire_timeout`. Waiting
 //!   tasks are served in the order they arrived: a released resource, or the
 //!   slot of one that was discarded or failed to open, goes straight to the
@@ -43,7 +44,7 @@ pub const Options = struct {
 };
 
 pub const Stats = struct {
-    /// Resources open: idle, in use or being opened.
+    /// Resources open: idle, in use or being opened, but not detached.
     open: usize,
     /// Resources waiting to be reused.
     idle: usize,
@@ -72,8 +73,8 @@ pub fn ResourcePool(comptime T: type, comptime Context: type) type {
         /// Idle resources, oldest first. Its length is `max_idle`.
         idle: []Idle,
         idle_len: usize = 0,
-        /// Resources open, idle or in use, or being opened or closed. Never
-        /// more than `max_size`.
+        /// Resources open, idle or in use, or being opened or closed, but not
+        /// detached. Never more than `max_size`.
         open: usize = 0,
         /// Tasks blocked in `acquire`, oldest first. While it isn't empty,
         /// nothing is free: `idle_len == 0` and `open == max_size`.
@@ -272,6 +273,14 @@ pub fn ResourcePool(comptime T: type, comptime Context: type) type {
             self.dropSlot();
         }
 
+        /// Take a resource from `acquire` out of the pool for good, without
+        /// closing it. The caller closes it, and its slot goes to the oldest
+        /// waiting task, so the pool can open another in its place.
+        pub fn detach(self: *Self, item: *T) void {
+            _ = item;
+            self.dropSlot();
+        }
+
         pub fn stats(self: *Self) Stats {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -460,6 +469,31 @@ test "discard frees the slot" {
     const b = try pool.acquire();
     try testing.expectEqual(2, b.id);
     pool.release(b);
+}
+
+test "detach frees the slot without closing" {
+    const io = testing.io;
+    var ctx: TestContext = .{ .gpa = testing.allocator };
+    var pool = try testPool(&ctx, .{ .max_size = 1, .acquire_timeout = null });
+    defer pool.deinit();
+
+    const S = struct {
+        fn run(p: *ResourcePool(TestContext.Item, Ptr)) !u32 {
+            const item = try p.acquire();
+            defer p.release(item);
+            return item.id;
+        }
+    };
+
+    const a = try pool.acquire();
+    var future = try io.concurrent(S.run, .{&pool});
+    try waitForWaiters(&pool, 1);
+    pool.detach(a);
+    // The waiter opened a new one, and the detached one is still open.
+    try testing.expectEqual(2, try future.await(io));
+    try testing.expectEqual(0, ctx.closed.load(.monotonic));
+    try testing.expectEqual(Stats{ .open = 1, .idle = 1, .waiting = 0 }, pool.stats());
+    ctx.close(a);
 }
 
 test "a failed open frees the slot" {
