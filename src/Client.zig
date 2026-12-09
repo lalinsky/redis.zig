@@ -360,7 +360,8 @@ fn run(self: *const Client, comptime func: anytype, args: anytype) !ReturnType(f
             if (!conn.broken) {
                 const error_reply = conn.error_reply;
                 if (error_reply == .reconnect) self.pool.discard(conn) else self.pool.release(conn);
-                if (err == error.RedisError and error_reply != .none and try self.retry(&attempts, "command", err)) continue;
+                // An error reply that says to try again.
+                if (error_reply != .none and try self.retry(&attempts, "command", err)) continue;
                 return err;
             }
             const phase = conn.phase;
@@ -376,8 +377,11 @@ fn run(self: *const Client, comptime func: anytype, args: anytype) !ReturnType(f
             // again, which the other commands would have returned above.
             if (conn.error_reply == .reconnect) conn.broken = true;
             if (conn.error_reply != .none and attempts < self.retry_attempts) {
+                // The error line is buffered, so this doesn't read.
+                const message = (reply.peekError() catch null) orelse "";
+                const err = Reply.errorFromMessage(message);
                 reply.deinit();
-                _ = try self.retry(&attempts, "command", error.RedisError);
+                _ = try self.retry(&attempts, "command", err);
                 continue;
             }
         } else {
@@ -461,13 +465,13 @@ fn retry(self: *const Client, attempts: *usize, what: []const u8, err: anyerror)
 
 /// Whether `err` may go away on another attempt. A canceled task is never
 /// retried: `error.Canceled` is reported only once, so retrying would lose
-/// the cancelation. Neither is a rejected password or database, which would
-/// only be rejected again, nor a timeout waiting for a connection from the pool,
-/// which would only wait again, nor a TLS error, such as a rejected
-/// certificate or an alert from the server.
+/// the cancelation. Neither is a rejected password or database, or a server
+/// in protected mode, which would only be rejected again, nor a timeout
+/// waiting for a connection from the pool, which would only wait again, nor
+/// a TLS error, such as a rejected certificate or an alert from the server.
 fn retryable(err: anyerror) bool {
     return switch (err) {
-        error.Canceled, error.AuthenticationFailed, error.InvalidDatabase, error.PoolTimeout, error.TlsNotEnabled => false,
+        error.Canceled, error.AuthenticationFailed, error.InvalidDatabase, error.ProtectedMode, error.PoolTimeout, error.TlsNotEnabled => false,
         // A bug in the command, which would only happen again.
         error.WrongArgumentCount => false,
         else => !isTlsError(err),
@@ -1402,7 +1406,7 @@ test "Client get holds the connection until deinit" {
         var reply = try client.query("RPUSH", &.{ "client_borrowed_list", "x" });
         reply.deinit();
     }
-    try std.testing.expectError(error.RedisError, client.get("client_borrowed_list"));
+    try std.testing.expectError(error.WrongType, client.get("client_borrowed_list"));
     try std.testing.expect(client.pool.stats().idle > 0);
 }
 
@@ -1472,7 +1476,7 @@ test "Client commands with many keys" {
         try std.testing.expect(client.pool.stats().idle > 0);
 
         // So does an error reply.
-        try std.testing.expectError(error.RedisError, client.lrangeAlloc(arena.allocator(), keys[0], 0, -1));
+        try std.testing.expectError(error.WrongType, client.lrangeAlloc(arena.allocator(), keys[0], 0, -1));
         try std.testing.expect(client.pool.stats().idle > 0);
     }
     try std.testing.expectEqual(1000, try client.del(&keys));
@@ -1905,6 +1909,26 @@ test "temporary error replies are retried" {
     }
     try client.set("k", "v", .none);
     try std.testing.expectError(error.RedisError, client.ping());
+}
+
+test "a temporary error reply is returned once retries run out" {
+    const io = std.testing.io;
+    var server: testing.FakeServer = try .init(io);
+    defer server.deinit(io);
+    var serving = try io.concurrent(testing.FakeServer.serve, .{ &server, io, &.{
+        "-LOADING Redis is loading the dataset in memory\r\n",
+        "-LOADING Redis is loading the dataset in memory\r\n",
+        "+PONG\r\n",
+    }, .hold });
+    defer serving.cancel(io) catch {};
+
+    var buf: [32]u8 = undefined;
+    var client = try initFake(&server, &buf, .{});
+    defer client.deinit();
+    const once = client.withOptions(.{ .retry_attempts = 1 });
+    try std.testing.expectError(error.ServerBusy, once.ping());
+    // The retry used the second reply.
+    try client.withOptions(.{ .retry_attempts = 0 }).ping();
 }
 
 test "a healthy idle connection is reused" {

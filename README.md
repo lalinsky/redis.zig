@@ -377,8 +377,9 @@ for (0..len) |_| {
   replies that come in more than one form.
 - The cursor holds the connection until `deinit`, which skips whatever
   wasn't read, so you can stop reading at any point.
-- A Redis error reply returns `error.RedisError` from a typed read, such as
-  `readString` or `readInteger`, also for an element inside an array.
+- A Redis error reply returns an error from a typed read, such as
+  `readString` or `readInteger`, also for an element inside an array (see
+  [Errors and Retries](#errors-and-retries)).
   Reading can continue with the next value. `lastError()` then returns
   the error's message, until the next call on the cursor. `peekError()`
   returns it before reading, without consuming it. `readValue(allocator)` doesn't
@@ -473,8 +474,32 @@ which the rest of a reply is unknown, breaks the connection. On a dedicated
 `Connection`, commands then return `error.ConnectionBroken`; close it and
 connect again.
 
-Commands return a Redis error reply as `error.RedisError`, without its
-message. To see the messages, such as `WRONGTYPE Operation against a key
+Commands return a Redis error reply as an error, by the code its message
+starts with:
+
+| Code | Error |
+|---|---|
+| `WRONGTYPE` | `error.WrongType` |
+| `OOM` | `error.ServerOutOfMemory` |
+| `READONLY` | `error.ReadOnlyReplica` |
+| `MISCONF` | `error.WritesDisabled` |
+| `NOREPLICAS` | `error.NotEnoughReplicas` |
+| `NOAUTH` | `error.AuthenticationRequired` |
+| `WRONGPASS` | `error.AuthenticationFailed` |
+| `NOPERM` | `error.NoPermission` |
+| `LOADING`, `BUSY`, `MASTERDOWN`, `TRYAGAIN`, `CLUSTERDOWN` | `error.ServerBusy` |
+| `UNBLOCKED` | `error.Unblocked` |
+| `DENIED` | `error.ProtectedMode` |
+| anything else, such as `ERR` | `error.RedisError` |
+
+They are `redis.ServerError`, and the connection stays usable after them,
+except `error.ProtectedMode`: a server in protected mode, which takes
+commands only from its own machine, closes the connection after it. Set a
+password on the server, or change its `protected-mode` or `bind` setting.
+In a pipeline, `.err` has the message, and `redis.Reply.errorFromMessage`
+gives the error for it.
+
+To see the messages, such as `WRONGTYPE Operation against a key
 holding the wrong kind of value`, set `log_error_replies`. It logs the
 message of each command whose reply is an error, `query` and AUTH
 included, as a warning in the `.redis` scope; errors inside an array reply
@@ -495,8 +520,8 @@ at most 1 s (`min_retry_backoff`, `max_retry_backoff`). A broken connection isn'
 retried once the reply has started, since the command has run. Neither is
 a read timeout, since a slow server may still be running the command
 (`retry_read_timeouts` turns that on, except for blocking commands), a
-canceled task, a rejected password or database, `error.PoolTimeout`, a
-TLS error or a pipeline.
+canceled task, a rejected password or database, `error.ProtectedMode`,
+`error.PoolTimeout`, a TLS error or a pipeline.
 
 If the connection breaks after the server got the command but before the
 reply arrived, the server may have run it, and a retry runs it again. An

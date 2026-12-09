@@ -40,7 +40,8 @@ pub const Result = union(enum) {
     /// The result of `expiretime`.
     expire_time: Connection.ExpireTime,
     /// The Redis error reply, such as `WRONGTYPE Operation against a key
-    /// holding the wrong kind of value`.
+    /// holding the wrong kind of value`. `Reply.errorFromMessage` tells
+    /// what kind of error it is.
     err: []u8,
 };
 

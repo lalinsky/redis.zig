@@ -17,6 +17,7 @@ pub const Expiry = Connection.Expiry;
 pub const Ttl = Connection.Ttl;
 pub const ExpireTime = Connection.ExpireTime;
 pub const Error = Connection.Error;
+pub const ServerError = Reply.ServerError;
 pub const FieldValue = Connection.FieldValue;
 pub const MemberScore = Connection.MemberScore;
 pub const Value = @import("protocol.zig").Value;
