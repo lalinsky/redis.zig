@@ -302,6 +302,32 @@ pub fn pipeline(self: *const Client) !Pipeline {
     return Pipeline.init(try self.acquire(&attempts), self.pool);
 }
 
+/// Take a connection out of the pool, for commands that change its state,
+/// such as MULTI/EXEC, WATCH, SELECT or CLIENT SETNAME. It's an idle one, or
+/// a new one opened with the client's settings, like for a command, with
+/// the timeouts and logging of this copy of the client. It no longer counts
+/// toward `Options.max_size`, so the pool can open another in its place.
+///
+/// Give it to `closeConnection` when done, before the client is
+/// `deinit`ed. It's never put back in the pool, since its state may have
+/// changed.
+///
+/// ```
+/// const conn = try client.takeConnection();
+/// defer client.closeConnection(conn);
+/// ```
+pub fn takeConnection(self: *const Client) !*Connection {
+    var attempts: usize = 0;
+    const conn = try self.acquire(&attempts);
+    self.pool.detach(conn);
+    return conn;
+}
+
+/// Close a connection from `takeConnection`, and free it.
+pub fn closeConnection(self: *const Client, conn: *Connection) void {
+    self.pool.context.close(conn);
+}
+
 /// Commands that change the state of the connection they run on. Pooled
 /// connections are shared, so these need a dedicated `Connection`. The list
 /// can't be complete; the rule is what matters.
@@ -326,7 +352,8 @@ const stateful_commands = [_][]const u8{
 /// that state on a connection the pool hands out again, so they are a
 /// compile error here. `SCRIPT DEBUG`, whose subcommand is only known at
 /// runtime, returns `error.StatefulCommand`. Run these, or commands whose
-/// name is only known at runtime, on a dedicated `Connection`.
+/// name is only known at runtime, on a dedicated `Connection`, such as one
+/// from `takeConnection`.
 ///
 /// The command is retried like any other until its reply starts arriving,
 /// so it may run twice; see `Options.retry_attempts`. Errors while reading
@@ -334,7 +361,7 @@ const stateful_commands = [_][]const u8{
 pub fn query(self: *const Client, comptime name: []const u8, args: []const []const u8) !Reply {
     comptime for (stateful_commands) |command| {
         if (std.ascii.eqlIgnoreCase(name, command)) {
-            @compileError("redis: " ++ name ++ " changes the connection's state, so it can't run on a pooled connection. Use a dedicated Connection.");
+            @compileError("redis: " ++ name ++ " changes the connection's state, so it can't run on a pooled connection. Use a dedicated Connection, such as from takeConnection.");
         }
     };
     // SCRIPT LOAD and the like are fine, but SCRIPT DEBUG puts the
@@ -1697,6 +1724,44 @@ test "canceling a query isn't retried" {
     try std.testing.expectError(error.Canceled, future.cancel(io));
     // A retry would have waited for the BLPOP timeout.
     try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+}
+
+test "takeConnection" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var client = try Client.init(gpa, io, "127.0.0.1:26379", .{ .max_size = 1, .database = 1, .acquire_timeout = .fromMilliseconds(100) });
+    defer client.deinit();
+
+    _ = try client.del(&.{"take_connection_key"});
+    // The idle connection is taken out of the pool.
+    try std.testing.expectEqual(1, client.pool.stats().idle);
+    const conn = try client.withOptions(.{ .read_timeout = .fromSeconds(60) }).takeConnection();
+    defer client.closeConnection(conn);
+    try std.testing.expectEqual(resource_pool.Stats{ .open = 0, .idle = 0, .waiting = 0 }, client.pool.stats());
+    try std.testing.expectEqual(std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } }, conn.read_timeout);
+
+    // It's in the client's database, and runs commands that change its
+    // state, while the pool opens another connection for the client.
+    {
+        var reply = try conn.query("MULTI", &.{});
+        defer reply.deinit();
+        try std.testing.expectEqualStrings("OK", try reply.readStatus());
+    }
+    {
+        var reply = try conn.query("SET", &.{ "take_connection_key", "a" });
+        defer reply.deinit();
+        try std.testing.expectEqualStrings("QUEUED", try reply.readStatus());
+    }
+    try std.testing.expect(try client.setnx("take_connection_key", "b", .none));
+    {
+        var reply = try conn.query("EXEC", &.{});
+        defer reply.deinit();
+        try std.testing.expectEqual(1, try reply.readArray());
+        try std.testing.expectEqualStrings("OK", try reply.readStatus());
+    }
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("a", (try client.getBuf(&buf, "take_connection_key")).?);
+    _ = try client.del(&.{"take_connection_key"});
 }
 
 test "withOptions" {

@@ -388,8 +388,9 @@ for (0..len) |_| {
 
 Commands that change the state of the connection they run on, such as
 MULTI/EXEC, WATCH, SELECT, SUBSCRIBE, MONITOR, HELLO, AUTH and CLIENT, need a
-dedicated `Connection`. On `Client`, connections are shared through the pool,
-so `client.query` with one of these is a compile error (or
+dedicated `Connection` (see [Dedicated Connections](#dedicated-connections)).
+On `Client`, connections are shared through the pool, so `client.query`
+with one of these is a compile error (or
 `error.StatefulCommand` for `SCRIPT DEBUG`, whose subcommand is only known
 at runtime). For the same reason, `client.query` needs a command name known
 at compile time. `Connection.query` accepts these commands and names chosen
@@ -397,6 +398,29 @@ at runtime. Commands that make the server send more than one reply, or keep
 sending (the SUBSCRIBE and UNSUBSCRIBE families, MONITOR, SYNC), aren't
 supported until there's an API for them: they are a compile error on
 `Client.query`, and `Connection.query` returns `error.UnsupportedCommand`.
+
+### Dedicated Connections
+
+For commands that change the state of their connection, such as
+MULTI/EXEC or WATCH, take a connection out of the client's pool:
+
+```zig
+const conn = try client.takeConnection();
+defer client.closeConnection(conn);
+
+var reply = try conn.query("MULTI", &.{});
+reply.deinit();
+// ...
+```
+
+It's an idle connection from the pool, or a new one, opened with the
+client's settings (TLS, password, database), and it has the timeouts of
+the client or the `withOptions` copy that took it. It has all the
+`Connection` methods, and its `query` accepts any command. It's never put
+back in the pool, and no longer counts toward `max_size`, so the pool can
+open another in its place. Close it with `closeConnection` before the
+client is `deinit`ed. Connecting is retried as for any command, but
+unlike on `Client`, commands on it aren't.
 
 ### Pipelining
 
