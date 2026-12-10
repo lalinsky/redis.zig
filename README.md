@@ -1,17 +1,14 @@
 # redis.zig
 
-A Redis client for Zig 0.17, built on `std.Io`. It works with any `Io`
-implementation that supports networking, such as `std.Io.Threaded` or
-[zio](https://github.com/lalinsky/zio).
+A full-featured Redis client for Zig 0.17 or newer, built on top of `std.Io`.
 
-- A connection pool that you share across tasks
-- Typed methods for common commands, plus `query` for any other command
-- Results read straight from the socket, with no allocation unless you ask for it
-- Pipelines, dedicated connections for transactions, and TLS
-- Retries with backoff for failures where the command can safely be sent again
+The client contains a connection pool, that you share across across tasks. There are
+typed wrappers for the most common Redis commands, plus `query` for everything else.
 
-It talks to a single Redis server over RESP2. It doesn't support Pub/Sub,
-Cluster, Sentinel or RESP3.
+You can either read data directly from the connection buffer, or have the results copied
+into your buffer, or allocated, depending on what you need.
+
+It currently only supports standalone Redis, there is no Sentinel/Cluster support yet.
 
 ## Installation
 
@@ -31,7 +28,7 @@ const redis = b.dependency("redis", .{
 exe.root_module.addImport("redis", redis.module("redis"));
 ```
 
-To connect over TLS, see [TLS](#tls). TLS is off by default.
+TLS support is disabled by default, see [TLS](#tls).
 
 ## Quick start
 
