@@ -10,8 +10,8 @@
     },
     .dependencies = .{
         .ztls = .{
-            .url = "git+https://github.com/lalinsky/ztls?ref=v0.3.2#229981633e9cb010f9b5b6e7077413eb515a3b99",
-            .hash = "ztls-0.3.2-kXOuzs5sDAAnFLXacWU3TcyxNRZagRAs86ZV2OkFFN9s",
+            .url = "git+https://github.com/lalinsky/ztls?ref=v0.3.3#d1ebf6fa3520e4aa9d3b1ff031afa1f7b598cc95",
+            .hash = "ztls-0.3.3-kXOuzh6LDABEk6RzRm3_DqW7092761tpesPbNwPraRfy",
         },
     },
 }
