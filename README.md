@@ -15,7 +15,7 @@ It currently only supports standalone Redis, there is no Sentinel/Cluster suppor
 Add the package to your `build.zig.zon`:
 
 ```sh
-zig fetch --save "git+https://github.com/lalinsky/redis.zig?ref=v0.1.0"
+zig fetch --save "git+https://github.com/lalinsky/redis.zig#v0.1.0"
 ```
 
 Then import the module in your `build.zig`:
